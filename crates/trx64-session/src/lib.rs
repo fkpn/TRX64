@@ -93,6 +93,11 @@ pub struct Session {
     /// Fork, P5 — the drive RAM expansion fitted at positions A and B, across a power cycle
     /// (the board stays fitted; its RAM comes up zeroed).
     pub ram_expansion_held: [u8; 2],
+    /// Fork, P6 — the speeder board at positions A and B across a power cycle.
+    pub speeder_held: [trx64_core::drive_speeder::SpeederKind; 2],
+    /// Fork, P6 — the board ROM the user chose for each position (name, bytes): session
+    /// configuration like [`CustomRoms`]. `None`: the drive ROM's DOS stands in.
+    pub speeder_roms: [Option<(String, Vec<u8>)>; 2],
 }
 
 /// Fork, P4 — ROM images the user chose (`None` = the ROM directory's).
@@ -258,6 +263,8 @@ impl Session {
             custom_roms: CustomRoms::default(),
             parallel_held: Default::default(),
             ram_expansion_held: [0, 0],
+            speeder_held: Default::default(),
+            speeder_roms: [None, None],
         }
     }
 
@@ -329,6 +336,11 @@ impl Session {
         }
         let _ = machine.drive8.set_ram_expansion(self.ram_expansion_held[0]);
         let _ = machine.drive_b.set_ram_expansion(self.ram_expansion_held[1]);
+        for (i, d) in [&mut machine.drive8, &mut machine.drive_b].into_iter().enumerate() {
+            if d.set_speeder(self.speeder_held[i]).is_ok() {
+                let _ = d.set_speeder_rom(self.speeder_roms[i].as_ref().map(|(_, b)| b.clone()));
+            }
+        }
         // Spec 875 §7 — the controllers go back into their boards while the positions
         // are off (A was switched off above for its type; B is off as it is built),
         // before the disks and before either comes back on: `rebase` here, `power(true)`
@@ -405,6 +417,7 @@ impl Session {
         self.drive_types = Some([self.machine.drive8.board(), self.machine.drive_b.board()]);
         self.parallel_held = [self.machine.drive8.parallel_cable(), self.machine.drive_b.parallel_cable()];
         self.ram_expansion_held = [self.machine.drive8.ram_expansion(), self.machine.drive_b.ram_expansion()];
+        self.speeder_held = [self.machine.drive8.speeder(), self.machine.drive_b.speeder()];
         self.iec_devices_held = self.machine.take_iec_devices();
         self.fdc_held = self.machine.take_fdc_controllers();
         self.machine = Machine::new_with_model(self.model);

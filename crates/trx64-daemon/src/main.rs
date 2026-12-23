@@ -6787,6 +6787,26 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_ram", p, format!("DRIVE {unit} RAM EXPANSION"))
         }
+        // Fork, P6 — `speeder [unit] [none|profdos-r4] [<board ROM>|default]`.
+        "speeder" => {
+            let mut toks = arg.split_whitespace().skip(1).peekable();
+            let mut unit = 8u64;
+            if let Some(t) = toks.peek() {
+                if let Ok(u) = t.trim_start_matches("drive").parse::<u64>() {
+                    unit = u;
+                    toks.next();
+                }
+            }
+            let mut p = json!({ "unit": unit });
+            if let Some(kind) = toks.next() {
+                p["board"] = json!(kind.to_ascii_lowercase());
+                let rest: Vec<&str> = toks.collect();
+                if !rest.is_empty() {
+                    p["rom"] = json!(unquote_arg(&rest.join(" ")));
+                }
+            }
+            ("session/drive_speeder", p, format!("DRIVE {unit} SPEEDER"))
+        }
         // Fork, P4 — `rom`, `rom kernal <path|default>`, `rom drive [unit] <path|default>`.
         "rom" | "roms" => {
             let target = rest.first().map(|t| t.to_ascii_lowercase());
@@ -8171,6 +8191,89 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "unit": unit,
                 "banks": trx64_core::drive::ram_expansion_name(d.ram_expansion()),
                 "board": d.board().name(),
+            }))
+        }
+
+        // Fork, P6 — the speeder board at `unit` (drive_speeder.rs, ported from Denise). `board`
+        // ("profdos-r4", "none") fits or removes it; `rom` is the board's own ROM file
+        // (Denise's "expanded" firmware, 16 KiB for Professional DOS) or "default" for the
+        // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
+        // Without either: a report. Board and ROM are kept across power cycles.
+        "session/drive_speeder" => {
+            use trx64_core::drive_speeder::SpeederKind;
+            let unit = match unit_param(&req.params) {
+                Ok(u) => u,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_speeder: {e}")),
+            };
+            let mut st = state.lock().unwrap();
+            let pos = match drive_position(&st, unit) {
+                Ok(p) => p,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_speeder: {e}")),
+            };
+            let slot = if pos == trx64_core::drive::DrivePosition::A { 0 } else { 1 };
+            let board = req.params.get("board").and_then(|v| v.as_str());
+            let rom = req.params.get("rom").and_then(|v| v.as_str());
+            if board.is_some() || rom.is_some() {
+                let kind = match board {
+                    Some(b) => match SpeederKind::parse(b) {
+                        Some(k) => k,
+                        None => return Response::err(id, -32602, format!("session/drive_speeder: unknown board '{b}' (profdos-r4 | none)")),
+                    },
+                    None => st.session.machine.drive(pos).speeder(),
+                };
+                let rom_choice: Option<Option<(String, Vec<u8>)>> = match rom {
+                    None => None,
+                    Some(r) if r.eq_ignore_ascii_case("default") || r.is_empty() => Some(None),
+                    Some(r) => {
+                        let path = std::path::Path::new(r);
+                        match std::fs::read(path) {
+                            Ok(bytes) => {
+                                if let Some(want) = kind.rom_size() {
+                                    if bytes.len() != want {
+                                        return Response::err(id, -32602, format!(
+                                            "session/drive_speeder: {} is {} bytes; a {} board ROM is {}",
+                                            path.display(), bytes.len(), kind.name(), want
+                                        ));
+                                    }
+                                }
+                                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.to_string());
+                                Some(Some((name, bytes)))
+                            }
+                            Err(e) => return Response::err(id, -32602, format!("session/drive_speeder: {}: {e}", path.display())),
+                        }
+                    }
+                };
+                let d = st.session.machine.drive_mut(pos);
+                if let Err(e) = d.set_speeder(kind) {
+                    return Response::err(id, -32602, format!("session/drive_speeder: {e}"));
+                }
+                if let Some(choice) = rom_choice {
+                    st.session.speeder_roms[slot] = choice;
+                }
+                let bytes = st.session.speeder_roms[slot].as_ref().map(|(_, b)| b.clone());
+                let d = st.session.machine.drive_mut(pos);
+                if d.speeder() != SpeederKind::None {
+                    if let Err(e) = d.set_speeder_rom(bytes) {
+                        return Response::err(id, -32602, format!("session/drive_speeder: {e}"));
+                    }
+                }
+                if d.powered() {
+                    d.power_on_reset();
+                }
+            }
+            let d = st.session.machine.drive(pos);
+            let rom_name = match (&st.session.speeder_roms[slot], d.speeder()) {
+                (_, SpeederKind::None) => json!(null),
+                (Some((n, _)), _) => json!(n),
+                (None, _) => json!("drive ROM"),
+            };
+            Response::ok(id, json!({
+                "unit": unit,
+                "speeder": d.speeder().name(),
+                "rom": rom_name,
+                "board": d.board().name(),
+                "parallelCable": d.parallel_cable().name(),
+                "ramExpansion": trx64_core::drive::ram_expansion_name(d.ram_expansion()),
             }))
         }
 

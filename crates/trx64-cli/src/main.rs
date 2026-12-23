@@ -73,6 +73,15 @@ struct Cli {
     #[arg(long, value_name = "BANKS")]
     drive_ram: Option<String>,
 
+    /// Fit a speeder board in drive 8 (fork, P6): `profdos-r4` (Professional DOS R3/R4;
+    /// with `--parallel-cable` and `--drive-ram 4000`). Live: `/speeder 8 <board> [rom]`.
+    #[arg(long, value_name = "BOARD")]
+    speeder: Option<String>,
+
+    /// The speeder board's own ROM (Denise's "expanded" firmware, 16 KiB for Professional DOS).
+    #[arg(long, value_name = "FILE")]
+    speeder_rom: Option<PathBuf>,
+
     /// ROM directory (KERNAL/BASIC/CHARGEN + 1541). Defaults to
     /// $C64RE_ROOT/resources/roms (matching the daemon's resolution).
     #[arg(long)]
@@ -616,6 +625,19 @@ fn main() {
     if let Some(banks) = &cli.drive_ram {
         if let Err(e) = engine.rpc("session/drive_ram", serde_json::json!({ "unit": 8, "banks": banks })) {
             eprintln!("--drive-ram: {e}");
+            std::process::exit(2);
+        }
+    }
+    if cli.speeder.is_some() || cli.speeder_rom.is_some() {
+        let mut p = serde_json::json!({ "unit": 8 });
+        if let Some(b) = &cli.speeder {
+            p["board"] = serde_json::json!(b);
+        }
+        if let Some(r) = &cli.speeder_rom {
+            p["rom"] = serde_json::json!(r.to_string_lossy());
+        }
+        if let Err(e) = engine.rpc("session/drive_speeder", p) {
+            eprintln!("--speeder: {e}");
             std::process::exit(2);
         }
     }

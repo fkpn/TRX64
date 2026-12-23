@@ -219,6 +219,8 @@ struct DriveBus<'a> {
     parallel: &'a mut crate::parallel::ParallelCable,
     /// The 8 KB RAM expansion banks ([`Drive1541::set_ram_expansion`]).
     exp_ram: &'a mut [Option<Box<[u8; 0x2000]>>; 5],
+    /// The speeder board (drive_speeder.rs), consulted before the stock map.
+    speeder: &'a mut crate::drive_speeder::Speeder,
 }
 
 /// Parse a RAM expansion bank list into a [`Drive1541::ram_expansion`] mask: `none`/`off`/`0`,
@@ -263,6 +265,16 @@ fn exp_bank(addr: u16) -> Option<usize> {
 }
 
 impl<'a> DriveBus<'a> {
+    /// A speeder board switched the CPU clock at `clk`: bring the platter up to the switch
+    /// at the old speed, then let it convert at the new one (drive_speeder.rs).
+    #[cold]
+    fn speed_switched(&mut self, clk: u64) {
+        if self.rotation.image.is_some() {
+            self.rotation.rotate_disk(clk);
+        }
+        self.rotation.frequency = self.speeder.is_fast() as usize;
+    }
+
     /// Live drive clock at the current access (= `*clk_ptr`). See `clk_ptr`.
     #[inline]
     fn clk(&self) -> u64 {
@@ -440,6 +452,18 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
 
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        if self.speeder.fitted() {
+            let clk = self.clk();
+            let mut changed = false;
+            let r = self.speeder.read(self.rom, addr, clk, &mut changed);
+            if changed {
+                self.speed_switched(clk);
+            }
+            if let crate::drive_speeder::Access::Value(v) = r {
+                *self.cpu_last_data = v;
+                return v;
+            }
+        }
         // An enabled expansion bank replaces the whole 8 KB block it covers — the RAM and VIA
         // mirrors below $8000, the ROM above (VICE memiec.c memiec_init, `drive_ramN_enabled`).
         if let Some(i) = exp_bank(addr) {
@@ -513,6 +537,17 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         // even for an unmapped address (drivemem.c:81-85), which is what makes the
         // next open-bus READ return it.
         *self.cpu_last_data = val;
+        if self.speeder.fitted() {
+            let clk = self.clk();
+            let mut changed = false;
+            let r = self.speeder.write(addr, clk, &mut changed);
+            if changed {
+                self.speed_switched(clk);
+            }
+            if let crate::drive_speeder::Access::Taken = r {
+                return;
+            }
+        }
         if let Some(i) = exp_bank(addr) {
             if let Some(b) = self.exp_ram[i].as_mut() {
                 b[(addr & 0x1fff) as usize] = val;
@@ -673,6 +708,8 @@ pub struct Drive1541 {
     /// The 8 KB RAM expansion of a 1541 (VICE `Drive%iRAM2000` … `RAMA000`): bank `i` is RAM
     /// at `$2000 * (i + 1)`, present when enabled. See [`Self::set_ram_expansion`].
     exp_ram: [Option<Box<[u8; 0x2000]>>; 5],
+    /// The speeder board fitted in a 1541 (drive_speeder.rs). See [`Self::set_speeder`].
+    speeder: crate::drive_speeder::Speeder,
     /// D1 — power. Off: not clocked, not on the IEC bus. Default on.
     powered: bool,
     /// D2 — the drive's own reset input held low. Not clocked, not on the bus.
@@ -811,6 +848,7 @@ impl Drive1541 {
             rotation: Rotation::new(),
             parallel: crate::parallel::ParallelCable::default(),
             exp_ram: Default::default(),
+            speeder: Default::default(),
             powered: true,
             reset_held: false,
             stopped: false,
@@ -1559,6 +1597,9 @@ impl Drive1541 {
         // The reset VIA's port A is all inputs: the drive lets go of the cable.
         self.parallel.drive_value = 0xff;
         self.parallel.flags = 0;
+        // A speeder board powers up at 1 MHz (the drive clock restarts at 0 too).
+        self.speeder.reset();
+        self.rotation.frequency = 0;
         {
             self.via1.clk = 0;
             let mut backend = Via1dBackend {
@@ -1863,6 +1904,7 @@ impl Drive1541 {
             number: dnr,
             parallel: &mut self.parallel,
             exp_ram: &mut self.exp_ram,
+            speeder: &mut self.speeder,
         };
         // Run whole instructions while the drive clock is behind the stop target
         // (VICE drivecpu.c:393 — `while (*clk_ptr < stop_clk)`). Once `reset_pending`
@@ -1894,6 +1936,11 @@ impl Drive1541 {
             if bus.pending_set_overflow {
                 bus.pending_set_overflow = false;
                 core.reg_p |= 0x40; // P_OVERFLOW
+            }
+            // A speeder's 2 MHz cycles took half the time: the run goes on for the time
+            // they saved (drive_speeder.rs).
+            if bus.speeder.fitted() {
+                self.stop_clk += bus.speeder.take_credit(core.clk);
             }
         }
         self.drive_clk = core.clk;
@@ -2132,6 +2179,46 @@ impl Drive1541 {
         f(&mut self.via2, &mut backend)
     }
 
+    // ── the speeder board (drive_speeder.rs) ────────────────────────────────────
+
+    /// The speeder board fitted in this drive.
+    pub fn speeder(&self) -> crate::drive_speeder::SpeederKind {
+        self.speeder.kind
+    }
+
+    /// Whether the board has a ROM of its own (otherwise the drive ROM's DOS stands in).
+    pub fn speeder_has_rom(&self) -> bool {
+        self.speeder.has_rom()
+    }
+
+    /// The CPU runs at 2 MHz now (a speeder board's clock).
+    pub fn speeder_fast(&self) -> bool {
+        self.speeder.is_fast()
+    }
+
+    /// Fit a speeder board, or remove it with `None`. Only a 1541 takes one. The board comes
+    /// up as at power-on (1 MHz); the drive is not reset here — a caller that changes the
+    /// running DOS's memory map resets it ([`Self::power_on_reset`]).
+    pub fn set_speeder(&mut self, kind: crate::drive_speeder::SpeederKind) -> Result<(), String> {
+        if kind != crate::drive_speeder::SpeederKind::None && self.board() != Board::B1541 {
+            return Err(format!("a {} takes no speeder board", self.board().name()));
+        }
+        // What the old board's fast cycles saved is the C64's time already: pay it out.
+        self.stop_clk += self.speeder.take_credit(self.core.clk);
+        if self.rotation.image.is_some() {
+            self.rotation.rotate_disk(self.core.clk);
+        }
+        self.speeder.set_kind(kind);
+        self.speeder.reset();
+        self.rotation.frequency = 0;
+        Ok(())
+    }
+
+    /// The board's own ROM (Denise's "expanded" firmware), or `None` to use the drive ROM's.
+    pub fn set_speeder_rom(&mut self, rom: Option<Vec<u8>>) -> Result<(), String> {
+        self.speeder.set_rom(rom)
+    }
+
     // ── the drive RAM expansion ─────────────────────────────────────────────────
 
     /// The enabled RAM expansion banks as a mask: bit 0 `$2000`, bit 1 `$4000`, bit 2 `$6000`,
@@ -2242,6 +2329,10 @@ impl Drive1541 {
             board_type: self.board().name().parse().unwrap_or(1541),
             parallel_cable: self.parallel.connected(),
             ram_expansion: self.ram_expansion(),
+            speeder: self.speeder.fitted().then(|| crate::drive_speeder::SpeederPart {
+                kind: self.speeder.kind,
+                state: self.speeder.state(self.core.clk),
+            }),
         }
     }
 
@@ -2281,6 +2372,22 @@ impl Drive1541 {
             crate::parallel::ParallelCableKind::None
         });
         self.set_ram_expansion(p.ram_expansion)?;
+        match p.speeder {
+            Some(sp) => {
+                if self.speeder.kind != sp.kind {
+                    self.speeder.set_kind(sp.kind);
+                }
+                self.speeder.restore_state(&sp.state, self.core.clk);
+                self.rotation.frequency = sp.state.fast as usize;
+            }
+            None => {
+                if self.speeder.fitted() {
+                    self.speeder.set_kind(crate::drive_speeder::SpeederKind::None);
+                    self.speeder.reset();
+                    self.rotation.frequency = 0;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2470,6 +2577,9 @@ impl Drive1541 {
         if let Some(b) = &self.board_1571 {
             return b.peek(addr);
         }
+        if let Some(v) = self.speeder.peek(&self.rom, addr) {
+            return v;
+        }
         if let Some(b) = exp_bank(addr).and_then(|i| self.exp_ram[i].as_ref()) {
             return b[(addr & 0x1fff) as usize];
         }
@@ -2610,6 +2720,9 @@ pub struct DrivePart {
     /// written when none): no expansion. The bytes ride the checkpoint beside the part.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub ram_expansion: u8,
+    /// The speeder board and its registers (drive_speeder.rs). Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speeder: Option<crate::drive_speeder::SpeederPart>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -2638,6 +2751,7 @@ impl Default for DrivePart {
             board_type: 1541,
             parallel_cable: false,
             ram_expansion: 0,
+            speeder: None,
         }
     }
 }
@@ -3003,6 +3117,7 @@ mod tests {
                 number: 0,
                 parallel: &mut d.parallel,
                 exp_ram: &mut d.exp_ram,
+                speeder: &mut d.speeder,
             };
             bus.write(0x0010, 0xAB);
 
@@ -3056,6 +3171,7 @@ mod tests {
             number: 0,
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
+            speeder: &mut d.speeder,
         };
 
         // VIA1: write the DDRB latch through the base window, read it back through
@@ -3103,6 +3219,7 @@ mod tests {
             number: 0,
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
+            speeder: &mut d.speeder,
         };
         // The FIRST $1800 PB write fires store_prb (composed out 0xff != oldpb 0,
         // the power-on reset value) and folds the drive's own pull into the iecbus:
@@ -3158,6 +3275,7 @@ mod tests {
             number: 0,
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
+            speeder: &mut d.speeder,
         };
         assert_eq!(
             bus.read(0x1C0C),
@@ -3372,6 +3490,7 @@ mod tests {
             number: 0,
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
+            speeder: &mut d.speeder,
         };
         assert_eq!(bus.read(0xC010), 0xEA);
     }

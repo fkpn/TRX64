@@ -62,6 +62,7 @@ pub mod m93c86;
 pub mod model;
 pub mod pot;
 pub mod parallel;
+pub mod drive_speeder;
 pub mod native_snapshot;
 pub mod recorder;
 pub mod rewind;

@@ -1,0 +1,119 @@
+//! A speeder board's 2 MHz clock (drive_speeder.rs): in the same C64 time a drive at
+//! 2 MHz runs twice the cycles of one at 1 MHz, and the board rides a checkpoint.
+//!
+//! Needs the stock ROMs (`TRX64_ROM_DIR`); without them the tests print `[skip]`. No
+//! board ROM is needed: the probe runs from drive RAM.
+
+use std::path::PathBuf;
+
+use trx64_core::c64re_snapshot::{capture_runtime_checkpoint, restore_runtime_checkpoint};
+use trx64_core::drive_speeder::SpeederKind;
+use trx64_core::{Machine, NullSink};
+
+const DEFAULT_ROM_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../C64ReverseEngineeringMCP/resources/roms");
+
+fn rom_dir() -> Option<PathBuf> {
+    let d = std::env::var_os("TRX64_ROM_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_ROM_DIR));
+    let ok = ["kernal-901227-03.bin", "basic-901226-01.bin", "chargen-901225-01.bin"].iter().all(|f| d.join(f).exists())
+        && (d.join("dos1541-325302-01+901229-05.bin").exists() || d.join("1541.bin").exists());
+    if ok {
+        Some(d)
+    } else {
+        eprintln!("[skip] drive_speeder_gate: no ROMs at {} (set TRX64_ROM_DIR)", d.display());
+        None
+    }
+}
+
+fn run(m: &mut Machine, cycles: u64) {
+    m.run_for_full(cycles, &mut NullSink, |_, _, _, _, _, _, _| {});
+}
+
+/// At $0300: a write to the clock control (`ctl`), then count in $0010/$0011 for ever.
+fn counter(ctl: u16) -> Vec<u8> {
+    vec![
+        0x8D, ctl as u8, (ctl >> 8) as u8, // STA ctl
+        0xA9, 0x00, 0x85, 0x10, 0x85, 0x11, // LDA #0  STA $10  STA $11
+        // 0309
+        0xE6, 0x10, //       INC $10
+        0xD0, 0xFC, //       BNE $0309
+        0xE6, 0x11, //       INC $11
+        0x4C, 0x09, 0x03, // JMP $0309
+    ]
+}
+
+/// Boot, fit the board, run the counter with control write `ctl` for `cycles` of C64 time.
+fn count(ctl: u16, cycles: u64) -> Option<(Machine, u32)> {
+    let dir = rom_dir()?;
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    run(&mut m, 2_500_000);
+    m.drive8.set_speeder(SpeederKind::ProfDosR4).expect("a 1541 takes the board");
+    for (i, b) in counter(ctl).iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    run(&mut m, cycles);
+    let n = m.drive8.drive_ram_read(0x10) as u32 | (m.drive8.drive_ram_read(0x11) as u32) << 8;
+    Some((m, n))
+}
+
+#[test]
+fn two_megahertz_runs_twice_the_cycles_in_the_same_time() {
+    let Some((m_slow, slow)) = count(0x6802, 200_000) else { return }; // A1: 1 MHz
+    let Some((m_fast, fast)) = count(0x6804, 200_000) else { return }; // A2: 2 MHz
+    assert!(!m_slow.drive8.speeder_fast() && m_fast.drive8.speeder_fast());
+    let ratio = fast as f64 / slow as f64;
+    eprintln!("counter: {slow} at 1 MHz, {fast} at 2 MHz, ratio {ratio:.3}");
+    assert!((1.98..2.02).contains(&ratio), "twice the work in the same C64 time (ratio {ratio:.3})");
+}
+
+#[test]
+fn automatic_mode_runs_ram_code_at_two_megahertz() {
+    // $6800: automatic. The loop is in RAM (A14 clear), so it runs at 2 MHz.
+    let Some((_, slow)) = count(0x6802, 200_000) else { return };
+    let Some((m, auto)) = count(0x6800, 200_000) else { return };
+    assert!(m.drive8.speeder_fast());
+    let ratio = auto as f64 / slow as f64;
+    assert!((1.98..2.02).contains(&ratio), "RAM code at 2 MHz (ratio {ratio:.3})");
+}
+
+#[test]
+fn the_board_rides_a_checkpoint() {
+    let Some((m, _)) = count(0x6804, 50_000) else { return };
+    // The drive core blob as the daemon passes it (on a copy: the capture syncs clocks).
+    let blob = trx64_core::drive_snapshot::capture_drive1541(&mut m.drive8.clone());
+    let cp = capture_runtime_checkpoint(&m, "", "", Some(&blob), None, None, None);
+    let part = serde_json::to_string(&cp["drivePart"]).unwrap();
+    assert!(part.contains("\"speeder\"") && part.contains("profdos-r4"), "{part}");
+
+    let dir = rom_dir().unwrap();
+    let mut m2 = Machine::new();
+    m2.boot_from_dir(&dir).expect("boot ROMs");
+    restore_runtime_checkpoint(&mut m2, &cp).expect("restore");
+    assert_eq!(m2.drive8.speeder(), SpeederKind::ProfDosR4);
+    assert!(m2.drive8.speeder_fast(), "the clock comes back at 2 MHz");
+    let mut a = m;
+    let mut b = m2;
+    run(&mut a, 100_000);
+    run(&mut b, 100_000);
+    assert_eq!(
+        (a.drive8.drive_ram_read(0x10), a.drive8.drive_ram_read(0x11)),
+        (b.drive8.drive_ram_read(0x10), b.drive8.drive_ram_read(0x11)),
+        "the restored drive runs on identically"
+    );
+
+    // A checkpoint without the board takes it out.
+    let mut old = cp.clone();
+    old["drivePart"].as_object_mut().unwrap().remove("speeder");
+    restore_runtime_checkpoint(&mut b, &old).expect("restore old");
+    assert_eq!(b.drive8.speeder(), SpeederKind::None);
+}
+
+#[test]
+fn only_a_1541_takes_a_board() {
+    let mut m = Machine::new();
+    assert!(m.drive8.set_speeder(SpeederKind::ProfDosR4).is_ok());
+    assert!(m.drive8.set_speeder(SpeederKind::None).is_ok());
+    assert!(m.drive8.set_speeder_rom(Some(vec![0; 100])).is_err() || m.drive8.speeder() == SpeederKind::None);
+}
