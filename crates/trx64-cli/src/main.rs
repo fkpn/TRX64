@@ -43,6 +43,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     window: bool,
 
+    /// Do not read gamepads (fork, P2a). Without this, connected pads drive the
+    /// joystick ports (`/pad` to see and change how).
+    #[arg(long, default_value_t = false)]
+    no_gamepad: bool,
+
     /// ROM directory (KERNAL/BASIC/CHARGEN + 1541). Defaults to
     /// $C64RE_ROOT/resources/roms (matching the daemon's resolution).
     #[arg(long)]
@@ -573,6 +578,11 @@ fn main() {
                 s.fullscreen = true;
             }
         });
+    }
+
+    // Fork, P2a: gamepads (hot-plug; settings in ~/.trx64/gamepad.toml).
+    if !cli.no_gamepad {
+        let _ = trx64_cli::gamepad::start(engine.clone());
     }
 
     // The per-frame emulation pump: advances the machine one frame at a time while the

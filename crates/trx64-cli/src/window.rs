@@ -439,13 +439,16 @@ impl App {
                     }
                     if new != self.joy {
                         self.joy = new;
-                        if new == JoyState::default() {
-                            self.engine.joystick_clear(joy_port);
-                        } else {
-                            self.engine.joystick_set(
-                                joy_port, new.up, new.down, new.left, new.right, new.fire,
-                            );
-                        }
+                        // Through the engine's mixer (fork, P2a), so a gamepad on the
+                        // same port is not overwritten.
+                        let bits = crate::joymix::JoyBits {
+                            up: new.up,
+                            down: new.down,
+                            left: new.left,
+                            right: new.right,
+                            fire: new.fire,
+                        };
+                        self.engine.joy_input(crate::joymix::JoySource::Keyboard, joy_port, bits);
                     }
                     return;
                 }
@@ -540,7 +543,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => {
                 // Closing the window does NOT quit the app — the cockpit keeps running.
                 // Drop the window + audio; release any held keys/joystick.
-                self.engine.joystick_clear(2);
+                self.joy = JoyState::default();
+                for port in [1, 2] {
+                    self.engine.joy_input(crate::joymix::JoySource::Keyboard, port, crate::joymix::JoyBits::default());
+                }
                 self.audio = None;
                 // The GPU path first: dropping it stops the pacer and hands the machine
                 // back to the wall-clock pump before the surface's window goes.

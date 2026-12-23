@@ -18,7 +18,7 @@
 //! the machine is running.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use trx64_daemon::{dispatch, Request, Response, SharedState};
@@ -41,6 +41,10 @@ pub struct Engine {
     frame_paced: Arc<AtomicBool>,
     /// Display settings + the window's status report, shared with `/display` (fork, P1).
     display: Arc<crate::display::DisplayShared>,
+    /// Joystick state per host source (keyboard, gamepads), ORed per port (fork, P2a).
+    joy_mix: Arc<Mutex<crate::joymix::JoyMix>>,
+    /// Gamepad settings and status, shared with `/pad` (fork, P2a).
+    pads: Arc<crate::gamepad::PadShared>,
 }
 
 /// What one frame-exact tick did (`session/tick { untilPublish: true }`).
@@ -79,12 +83,32 @@ impl Engine {
             joystick_mode: Arc::new(AtomicU8::new(0)),
             frame_paced: Arc::new(AtomicBool::new(false)),
             display: Arc::new(crate::display::DisplayShared::default()),
+            joy_mix: Arc::default(),
+            pads: Arc::default(),
         }
     }
 
     /// The display settings the window follows and the status it reports (fork, P1).
     pub fn display(&self) -> &crate::display::DisplayShared {
         &self.display
+    }
+
+    /// Gamepad settings and status (fork, P2a).
+    pub fn pads(&self) -> &crate::gamepad::PadShared {
+        &self.pads
+    }
+
+    /// `source` now holds `bits` on control port `port` (1 or 2). The port gets the OR
+    /// of every source, and the daemon hears only of changes (fork, P2a).
+    pub fn joy_input(&self, source: crate::joymix::JoySource, port: u8, bits: crate::joymix::JoyBits) {
+        let mut mix = self.joy_mix.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = mix.set(source, port, bits) {
+            if b.is_idle() {
+                self.joystick_clear(port);
+            } else {
+                self.joystick_set(port, b.up, b.down, b.left, b.right, b.fire);
+            }
+        }
     }
 
     /// Whether the GPU window's pacer currently owns advancing the machine.
@@ -284,6 +308,11 @@ impl Engine {
             // Fork, P1: like `window`, a property of THIS front-end's window, not of the
             // machine — the daemon has no display to configure.
             "display" => self.verb_display(&rest),
+            // Fork, P2a: gamepads are host input devices, like the keyboard joystick.
+            "pad" | "pads" | "gamepad" => match self.pads.apply_verb(&rest) {
+                Ok(s) => CmdResult::text(s),
+                Err(e) => CmdResult::text(e),
+            },
             "help" => CmdResult::text(help_text()),
             "quit" | "exit" => {
                 self.quit.store(true, Ordering::SeqCst);
@@ -354,7 +383,7 @@ impl Engine {
         self.joystick_mode.store(mode, Ordering::SeqCst);
         // Release any held joystick on a port we're leaving (avoid a stuck direction).
         if prev != 0 && prev != mode {
-            let _ = self.rpc("session/joystick_clear", json!({ "port": prev }));
+            self.joy_input(crate::joymix::JoySource::Keyboard, prev, crate::joymix::JoyBits::default());
         }
         let label = match mode {
             0 => "JOYSTICK OFF (WASD/Space type normally).".to_string(),
@@ -758,6 +787,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /load <prg>          load a .prg into RAM (no run)
   /warp on|off         8× / real-time pacing (the model's frame rate)
   /joystick off|port1|port2   route WASD+Space to the joystick (off = type)
+  /pad                 gamepads: ports, button map (/pad help)
   /window              spawn the native emulator window
   /dump | /snapshot <path>   write a .c64re snapshot
   /restore | /undump | /loadsnapshot <path>   load a .c64re snapshot

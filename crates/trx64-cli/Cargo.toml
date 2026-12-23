@@ -61,6 +61,10 @@ cpal = "0.15"
 trx64-gpu = { path = "../trx64-gpu" }
 # Lock-free SPSC ring between the audio drain thread and the output callback.
 rtrb = "0.4"
+# Fork P2a: USB/Bluetooth gamepads (XInput/WGI, evdev, IOKit), mapping file in ~/.trx64.
+gilrs = "0.11"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 # High-resolution waitable timer + MMCSS registration for the frame pacer.

@@ -49,6 +49,12 @@ fn key_matrix(key: &str) -> Option<(u8, u8)> {
 /// The c64re key id of RESTORE: not in the matrix, it pulls /NMI.
 pub const RESTORE_KEY: &str = "RESTORE";
 
+/// Is `key` a c64re key id the keyboard knows (a matrix key, or RESTORE)? For front-ends
+/// that let a user name keys, e.g. a gamepad button mapped to SPACE.
+pub fn is_key_name(key: &str) -> bool {
+    key == RESTORE_KEY || key_matrix(key).is_some()
+}
+
 /// Shifted PETSCII characters → their unshifted base key (the key is pressed
 /// together with L_SHIFT). Mirrors the TS `SHIFTED_CHARS`.
 fn shifted_base(ch: char) -> Option<&'static str> {
