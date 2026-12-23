@@ -68,6 +68,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     parallel_cable: bool,
 
+    /// Fit 8 KiB RAM expansion banks in drive 8 (fork, P5): `8000` for SpeedDOS Expert and
+    /// Dolphin DOS 2, any of 2000,4000,6000,8000,a000. Live: `/driveram 8 <banks>|off`.
+    #[arg(long, value_name = "BANKS")]
+    drive_ram: Option<String>,
+
     /// ROM directory (KERNAL/BASIC/CHARGEN + 1541). Defaults to
     /// $C64RE_ROOT/resources/roms (matching the daemon's resolution).
     #[arg(long)]
@@ -605,6 +610,12 @@ fn main() {
     if cli.parallel_cable {
         if let Err(e) = engine.rpc("session/drive_parallel", serde_json::json!({ "unit": 8, "cable": "standard" })) {
             eprintln!("--parallel-cable: {e}");
+            std::process::exit(2);
+        }
+    }
+    if let Some(banks) = &cli.drive_ram {
+        if let Err(e) = engine.rpc("session/drive_ram", serde_json::json!({ "unit": 8, "banks": banks })) {
+            eprintln!("--drive-ram: {e}");
             std::process::exit(2);
         }
     }

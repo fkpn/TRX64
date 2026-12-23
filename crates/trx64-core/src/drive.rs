@@ -217,6 +217,49 @@ struct DriveBus<'a> {
     number: usize,
     /// The user-port parallel cable on VIA1 port A (parallel.rs).
     parallel: &'a mut crate::parallel::ParallelCable,
+    /// The 8 KB RAM expansion banks ([`Drive1541::set_ram_expansion`]).
+    exp_ram: &'a mut [Option<Box<[u8; 0x2000]>>; 5],
+}
+
+/// Parse a RAM expansion bank list into a [`Drive1541::ram_expansion`] mask: `none`/`off`/`0`,
+/// or bank addresses separated by commas, as `8000` / `$8000` / `0x8000`, `2000,4000,6000`.
+pub fn parse_ram_expansion(s: &str) -> Result<u8, String> {
+    let s = s.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "" | "none" | "off" | "0") {
+        return Ok(0);
+    }
+    let mut mask = 0u8;
+    for t in s.split(|c: char| c == ',' || c == '+' || c.is_whitespace()).filter(|t| !t.is_empty()) {
+        let h = t.trim_start_matches('$').trim_start_matches("0x");
+        let bit = match u16::from_str_radix(h, 16) {
+            Ok(0x2000) => 0,
+            Ok(0x4000) => 1,
+            Ok(0x6000) => 2,
+            Ok(0x8000) => 3,
+            Ok(0xa000) => 4,
+            _ => return Err(format!("'{t}' is not a RAM expansion bank (2000, 4000, 6000, 8000, a000)")),
+        };
+        mask |= 1 << bit;
+    }
+    Ok(mask)
+}
+
+/// A RAM expansion mask as [`parse_ram_expansion`] reads it back: `none`, or `2000,8000`.
+pub fn ram_expansion_name(mask: u8) -> String {
+    if mask == 0 {
+        return "none".into();
+    }
+    (0..5).filter(|i| mask & (1 << i) != 0).map(|i| format!("{:04x}", 0x2000 * (i + 1))).collect::<Vec<_>>().join(",")
+}
+
+/// The bank of the 1541 RAM expansion that `addr` falls in (`$2000`→0 … `$A000`→4), or `None`
+/// outside `$2000-$BFFF`.
+#[inline]
+fn exp_bank(addr: u16) -> Option<usize> {
+    match addr {
+        0x2000..=0xBFFF => Some((addr >> 13) as usize - 1),
+        _ => None,
+    }
 }
 
 impl<'a> DriveBus<'a> {
@@ -397,6 +440,15 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
 
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        // An enabled expansion bank replaces the whole 8 KB block it covers — the RAM and VIA
+        // mirrors below $8000, the ROM above (VICE memiec.c memiec_init, `drive_ramN_enabled`).
+        if let Some(i) = exp_bank(addr) {
+            if let Some(b) = &self.exp_ram[i] {
+                let v = b[(addr & 0x1fff) as usize];
+                *self.cpu_last_data = v;
+                return v;
+            }
+        }
         match addr {
             0x0000..=0x7FFF => {
                 // VIA1: $1800-$1BFF (mirror every $400) — the 1:1-ported viacore
@@ -461,6 +513,12 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         // even for an unmapped address (drivemem.c:81-85), which is what makes the
         // next open-bus READ return it.
         *self.cpu_last_data = val;
+        if let Some(i) = exp_bank(addr) {
+            if let Some(b) = self.exp_ram[i].as_mut() {
+                b[(addr & 0x1fff) as usize] = val;
+                return;
+            }
+        }
         match addr {
             0x0000..=0x7FFF => {
                 // Same window map as `read` — see the comment there. The decode
@@ -612,6 +670,9 @@ pub struct Drive1541 {
     /// cable kind is part of the drive's configuration ([`DrivePart`]); the C64 side
     /// feeds `cpu_value` before each catch-up and takes the FLAG edges after it.
     parallel: crate::parallel::ParallelCable,
+    /// The 8 KB RAM expansion of a 1541 (VICE `Drive%iRAM2000` … `RAMA000`): bank `i` is RAM
+    /// at `$2000 * (i + 1)`, present when enabled. See [`Self::set_ram_expansion`].
+    exp_ram: [Option<Box<[u8; 0x2000]>>; 5],
     /// D1 — power. Off: not clocked, not on the IEC bus. Default on.
     powered: bool,
     /// D2 — the drive's own reset input held low. Not clocked, not on the bus.
@@ -749,6 +810,7 @@ impl Drive1541 {
             disk_write_unreported: false,
             rotation: Rotation::new(),
             parallel: crate::parallel::ParallelCable::default(),
+            exp_ram: Default::default(),
             powered: true,
             reset_held: false,
             stopped: false,
@@ -918,7 +980,10 @@ impl Drive1541 {
                 b.set_number(self.dnr());
                 self.board_1571 = Some(b);
             }
-            Board::B1541 => self.ram.fill(0),
+            Board::B1541 => {
+                self.ram.fill(0);
+                self.clear_ram_expansion_1541();
+            }
         }
         self.cpu_last_data = 0;
         // Fresh electronics at their reset state; nothing runs while the drive is off.
@@ -1274,6 +1339,7 @@ impl Drive1541 {
         if on {
             self.powered = true;
             self.ram.fill(0);
+            self.clear_ram_expansion_1541();
             self.cpu_last_data = 0;
             if let Some(b) = self.board_1581.as_mut() {
                 b.ram_mut().fill(0);
@@ -1796,6 +1862,7 @@ impl Drive1541 {
             pending_set_overflow: false,
             number: dnr,
             parallel: &mut self.parallel,
+            exp_ram: &mut self.exp_ram,
         };
         // Run whole instructions while the drive clock is behind the stop target
         // (VICE drivecpu.c:393 — `while (*clk_ptr < stop_clk)`). Once `reset_pending`
@@ -2065,6 +2132,102 @@ impl Drive1541 {
         f(&mut self.via2, &mut backend)
     }
 
+    // ── the drive RAM expansion ─────────────────────────────────────────────────
+
+    /// The enabled RAM expansion banks as a mask: bit 0 `$2000`, bit 1 `$4000`, bit 2 `$6000`,
+    /// bit 3 `$8000`, bit 4 `$A000` (each 8 KB). A 1570/1571 reports its `$4000`/`$6000` pair
+    /// (its RAM sits at `$4800-$7FFF`, over the CIA); a 1581 has none.
+    pub fn ram_expansion(&self) -> u8 {
+        if self.board_1581.is_some() {
+            return 0;
+        }
+        if let Some(b) = &self.board_1571 {
+            let (r4, r6) = b.ram_expansion();
+            return (r4 as u8) << 1 | (r6 as u8) << 2;
+        }
+        self.exp_ram.iter().enumerate().fold(0, |m, (i, b)| m | ((b.is_some() as u8) << i))
+    }
+
+    /// Fit or remove RAM expansion banks (mask as [`Self::ram_expansion`]). A bank being added
+    /// starts zeroed; one kept keeps its bytes. A 1541 takes any of the five banks (SpeedDOS
+    /// Expert and DolphinDOS 2 use `$8000`, Professional DOS `$2000`/`$4000`/`$6000`); a
+    /// 1570/1571 only `$4000` and `$6000` (VICE drive-check.c); a 1581 none. Refused, and
+    /// nothing changes, when the board cannot take a bank asked for.
+    pub fn set_ram_expansion(&mut self, mask: u8) -> Result<(), String> {
+        if mask & !0x1f != 0 {
+            return Err(format!("RAM expansion mask {mask:#04x}: only five banks, $2000-$A000"));
+        }
+        if self.board_1581.is_some() {
+            return if mask == 0 { Ok(()) } else { Err("a 1581 takes no RAM expansion".into()) };
+        }
+        if let Some(b) = self.board_1571.as_mut() {
+            if mask & !0x06 != 0 {
+                return Err("a 1570/1571 takes RAM expansion only at $4000 and $6000".into());
+            }
+            b.set_ram_expansion(mask & 0x02 != 0, mask & 0x04 != 0);
+            return Ok(());
+        }
+        for (i, bank) in self.exp_ram.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                *bank = None;
+            } else if bank.is_none() {
+                *bank = Some(Box::new([0u8; 0x2000]));
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_ram_expansion_1541(&mut self) {
+        for b in self.exp_ram.iter_mut().flatten() {
+            b.fill(0);
+        }
+    }
+
+    /// The expansion RAM's bytes for a checkpoint: a 1541's enabled banks in address order
+    /// (8 KB each), a 1570/1571's `$4800-$7FFF` block. `None` when nothing is fitted.
+    pub fn ram_expansion_bytes(&self) -> Option<Vec<u8>> {
+        if self.ram_expansion() == 0 {
+            return None;
+        }
+        if let Some(b) = &self.board_1571 {
+            return b.ram_expansion_bytes().map(|x| x.to_vec());
+        }
+        Some(self.exp_ram.iter().flatten().flat_map(|b| b.iter().copied()).collect())
+    }
+
+    /// Put the expansion RAM back from [`Self::ram_expansion_bytes`] (after the part, which
+    /// fits the banks). `None` (a checkpoint without the node) zeroes it. A length that does not
+    /// fit the banks is refused.
+    pub fn restore_ram_expansion_bytes(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        if let Some(b) = self.board_1571.as_mut() {
+            if let Some(x) = b.ram_expansion_bytes_mut() {
+                match bytes {
+                    Some(src) if src.len() == x.len() => x.copy_from_slice(src),
+                    Some(src) => return Err(format!("drive RAM expansion: {} bytes, the 1571 has {}", src.len(), x.len())),
+                    None => x.fill(0),
+                }
+            }
+            return Ok(());
+        }
+        let banks: Vec<&mut Box<[u8; 0x2000]>> = self.exp_ram.iter_mut().flatten().collect();
+        match bytes {
+            None => banks.into_iter().for_each(|b| b.fill(0)),
+            Some(src) if src.len() == banks.len() * 0x2000 => {
+                for (b, chunk) in banks.into_iter().zip(src.chunks(0x2000)) {
+                    b.copy_from_slice(chunk);
+                }
+            }
+            Some(src) => {
+                return Err(format!(
+                    "drive RAM expansion: {} bytes for {} banks of 8 KB",
+                    src.len(),
+                    banks.len()
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// Spec 870 — the part state for a checkpoint.
     pub fn part(&self) -> DrivePart {
         DrivePart {
@@ -2078,6 +2241,7 @@ impl Drive1541 {
             atn_stop_latest: self.atn_stop_latest,
             board_type: self.board().name().parse().unwrap_or(1541),
             parallel_cable: self.parallel.connected(),
+            ram_expansion: self.ram_expansion(),
         }
     }
 
@@ -2116,6 +2280,7 @@ impl Drive1541 {
         } else {
             crate::parallel::ParallelCableKind::None
         });
+        self.set_ram_expansion(p.ram_expansion)?;
         Ok(())
     }
 
@@ -2305,6 +2470,9 @@ impl Drive1541 {
         if let Some(b) = &self.board_1571 {
             return b.peek(addr);
         }
+        if let Some(b) = exp_bank(addr).and_then(|i| self.exp_ram[i].as_ref()) {
+            return b[(addr & 0x1fff) as usize];
+        }
         // via1d1541.c:345 — driveid = (number << 5) & 0x60, the device-ID jumpers.
         let driveid = ((self.dnr() << 5) & 0x60) as u8;
         match addr {
@@ -2438,6 +2606,14 @@ pub struct DrivePart {
     /// written when off): no cable, so older checkpoints restore as they were.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel_cable: bool,
+    /// The RAM expansion banks fitted ([`Drive1541::ram_expansion`] mask). Absent (and not
+    /// written when none): no expansion. The bytes ride the checkpoint beside the part.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub ram_expansion: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 fn board_type_1541() -> u16 {
@@ -2461,6 +2637,7 @@ impl Default for DrivePart {
             atn_stop_latest: 0,
             board_type: 1541,
             parallel_cable: false,
+            ram_expansion: 0,
         }
     }
 }
@@ -2825,6 +3002,7 @@ mod tests {
                 pending_set_overflow: false,
                 number: 0,
                 parallel: &mut d.parallel,
+                exp_ram: &mut d.exp_ram,
             };
             bus.write(0x0010, 0xAB);
 
@@ -2877,6 +3055,7 @@ mod tests {
             pending_set_overflow: false,
             number: 0,
             parallel: &mut d.parallel,
+            exp_ram: &mut d.exp_ram,
         };
 
         // VIA1: write the DDRB latch through the base window, read it back through
@@ -2923,6 +3102,7 @@ mod tests {
             pending_set_overflow: false,
             number: 0,
             parallel: &mut d.parallel,
+            exp_ram: &mut d.exp_ram,
         };
         // The FIRST $1800 PB write fires store_prb (composed out 0xff != oldpb 0,
         // the power-on reset value) and folds the drive's own pull into the iecbus:
@@ -2977,6 +3157,7 @@ mod tests {
             pending_set_overflow: false,
             number: 0,
             parallel: &mut d.parallel,
+            exp_ram: &mut d.exp_ram,
         };
         assert_eq!(
             bus.read(0x1C0C),
@@ -3190,6 +3371,7 @@ mod tests {
             pending_set_overflow: false,
             number: 0,
             parallel: &mut d.parallel,
+            exp_ram: &mut d.exp_ram,
         };
         assert_eq!(bus.read(0xC010), 0xEA);
     }

@@ -1765,6 +1765,12 @@ pub fn capture_runtime_checkpoint_with(
     if let Some(node) = drive_b_node(m) {
         tree["driveB"] = node;
     }
+    // Fork, P5 — the drive RAM expansion's bytes (the banks the part names, in address
+    // order). Only written when banks are fitted, so a checkpoint of a stock drive is the one
+    // it was; absent restores the banks zeroed.
+    if let Some(b) = m.drive8.ram_expansion_bytes() {
+        tree["driveRamExpansion"] = ta_u8(&b);
+    }
     // Spec 873 §9 — the folder devices: the device, never the disk. Unit, root path,
     // profile, line state, channels (host path + position + the unwritten chunk), the
     // command buffer, status, current directory, an open listing, boot file, read-only.
@@ -2078,6 +2084,12 @@ fn drive_b_node(m: &Machine) -> Option<serde_json::Value> {
         "disk": disk.unwrap_or(serde_json::Value::Null),
         "driveDiskImage": overlay.map(|o| ta_u8(&o)).unwrap_or(serde_json::Value::Null),
     }))
+    .map(|mut node| {
+        if let Some(x) = b.ram_expansion_bytes() {
+            node["ramExpansion"] = ta_u8(&x);
+        }
+        node
+    })
 }
 
 /// Spec 871 — restore position B from its node, or put B back as a machine is built
@@ -2121,6 +2133,7 @@ fn restore_drive_b(m: &mut Machine, node: Option<&serde_json::Value>) -> Result<
         _ => DrivePart::default_for(DrivePosition::B),
     };
     b.restore_part(&part)?;
+    b.restore_ram_expansion_bytes(node.get("ramExpansion").and_then(ta_u8_decode).as_deref())?;
     // The ROM is not in a checkpoint (Spec 870 §9): the host gives it. A B that the
     // restore switches on had no power here, so the ROM it was given has not come into
     // force yet — the restore is its power-on for that purpose.
@@ -2372,6 +2385,7 @@ pub fn restore_runtime_checkpoint(
         _ => crate::drive::DrivePart::default(),
     };
     m.drive8.restore_part(&part)?;
+    m.drive8.restore_ram_expansion_bytes(cp.get("driveRamExpansion").and_then(ta_u8_decode).as_deref())?;
     // Spec 871 — position B, then the device map for both.
     restore_drive_b(m, cp.get("driveB"))?;
     // Spec 875 — the host's controllers in the 1581s.

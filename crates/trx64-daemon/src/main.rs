@@ -6773,6 +6773,20 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_parallel", p, format!("DRIVE {unit} PARALLEL CABLE"))
         }
+        // Fork, P5 — `driveram [unit] [banks|off]`: the drive RAM expansion (`8000`, `2000,4000`).
+        "driveram" => {
+            let unit = rest.iter().find_map(|u| u.trim_start_matches("drive").parse::<u64>().ok().filter(|u| (8..=11).contains(u))).unwrap_or(8);
+            let mut p = json!({ "unit": unit });
+            let banks: Vec<&str> = rest
+                .iter()
+                .map(|t| t.as_ref())
+                .filter(|t: &&str| !(t.starts_with("drive") || t.parse::<u64>().map(|u| (8..=11).contains(&u)).unwrap_or(false)))
+                .collect();
+            if !banks.is_empty() {
+                p["banks"] = json!(banks.join(","));
+            }
+            ("session/drive_ram", p, format!("DRIVE {unit} RAM EXPANSION"))
+        }
         // Fork, P4 — `rom`, `rom kernal <path|default>`, `rom drive [unit] <path|default>`.
         "rom" | "roms" => {
             let target = rest.first().map(|t| t.to_ascii_lowercase());
@@ -8126,6 +8140,37 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "cable": d.parallel_cable().name(),
                 "board": board.name(),
                 "active": d.parallel_cable() != trx64_core::parallel::ParallelCableKind::None && board == trx64_core::drive::Board::B1541,
+            }))
+        }
+
+        // Fork, P5 — the drive RAM expansion at `unit` (VICE `Drive8RAM2000` … `RAMA000`). With
+        // `banks` ("8000", "2000,4000,6000", "none") it fits or removes 8 KiB banks, live (a bank
+        // added starts zeroed); without, it reports. A 1541 takes $2000-$A000, a 1570/1571 $4000
+        // and $6000, a 1581 none.
+        "session/drive_ram" => {
+            let unit = match unit_param(&req.params) {
+                Ok(u) => u,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_ram: {e}")),
+            };
+            let mut st = state.lock().unwrap();
+            let pos = match drive_position(&st, unit) {
+                Ok(p) => p,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_ram: {e}")),
+            };
+            if let Some(b) = req.params.get("banks").and_then(|v| v.as_str()) {
+                let mask = match trx64_core::drive::parse_ram_expansion(b) {
+                    Ok(m) => m,
+                    Err(e) => return Response::err(id, -32602, format!("session/drive_ram: {e}")),
+                };
+                if let Err(e) = st.session.machine.drive_mut(pos).set_ram_expansion(mask) {
+                    return Response::err(id, -32602, format!("session/drive_ram: {e}"));
+                }
+            }
+            let d = st.session.machine.drive(pos);
+            Response::ok(id, json!({
+                "unit": unit,
+                "banks": trx64_core::drive::ram_expansion_name(d.ram_expansion()),
+                "board": d.board().name(),
             }))
         }
 

@@ -429,6 +429,13 @@ impl Drive1571 {
     pub fn ram_expansion(&self) -> (bool, bool) {
         (self.ram4, self.ram6)
     }
+    /// The expansion's bytes (`$4800-$7FFF`), when it has been allocated.
+    pub fn ram_expansion_bytes(&self) -> Option<&[u8]> {
+        self.ram_x.as_deref().map(|x| &x[..])
+    }
+    pub fn ram_expansion_bytes_mut(&mut self) -> Option<&mut [u8]> {
+        self.ram_x.as_deref_mut().map(|x| &mut x[..])
+    }
     /// The expansion's bytes zero (a power-on allocates it zeroed); nothing when it is off.
     pub fn clear_ram_expansion(&mut self) {
         if let Some(x) = self.ram_x.as_mut() {

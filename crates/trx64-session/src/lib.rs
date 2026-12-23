@@ -90,6 +90,9 @@ pub struct Session {
     /// Fork, P4 — the user-port parallel cable at positions A and B across a power cycle:
     /// the cable stays plugged in when the C64 is switched off.
     pub parallel_held: [trx64_core::parallel::ParallelCableKind; 2],
+    /// Fork, P5 — the drive RAM expansion fitted at positions A and B, across a power cycle
+    /// (the board stays fitted; its RAM comes up zeroed).
+    pub ram_expansion_held: [u8; 2],
 }
 
 /// Fork, P4 — ROM images the user chose (`None` = the ROM directory's).
@@ -254,6 +257,7 @@ impl Session {
             rom_dirs: Vec::new(),
             custom_roms: CustomRoms::default(),
             parallel_held: Default::default(),
+            ram_expansion_held: [0, 0],
         }
     }
 
@@ -323,6 +327,8 @@ impl Session {
         if let Some([_, b]) = types {
             let _ = machine.set_drive_board(trx64_core::drive::DrivePosition::B, b);
         }
+        let _ = machine.drive8.set_ram_expansion(self.ram_expansion_held[0]);
+        let _ = machine.drive_b.set_ram_expansion(self.ram_expansion_held[1]);
         // Spec 875 §7 — the controllers go back into their boards while the positions
         // are off (A was switched off above for its type; B is off as it is built),
         // before the disks and before either comes back on: `rebase` here, `power(true)`
@@ -398,6 +404,7 @@ impl Session {
         self.drive_b_state = Some((self.machine.drive_b.unit_jumpers(), self.machine.drive_b.powered()));
         self.drive_types = Some([self.machine.drive8.board(), self.machine.drive_b.board()]);
         self.parallel_held = [self.machine.drive8.parallel_cable(), self.machine.drive_b.parallel_cable()];
+        self.ram_expansion_held = [self.machine.drive8.ram_expansion(), self.machine.drive_b.ram_expansion()];
         self.iec_devices_held = self.machine.take_iec_devices();
         self.fdc_held = self.machine.take_fdc_controllers();
         self.machine = Machine::new_with_model(self.model);
