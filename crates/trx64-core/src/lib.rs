@@ -61,6 +61,7 @@ pub mod keyboard;
 pub mod m93c86;
 pub mod model;
 pub mod pot;
+pub mod parallel;
 pub mod native_snapshot;
 pub mod recorder;
 pub mod rewind;
@@ -1216,6 +1217,18 @@ impl Machine {
         }
         self.ram[0xE000..=0xFFFF].copy_from_slice(&data);
         self.kernal_rom.copy_from_slice(&data);
+        Ok(())
+    }
+
+    /// Fork, P4 — a KERNAL of the user's choosing (SpeedDOS, Dolphin DOS, JiffyDOS, ...)
+    /// as bytes, in place of the model's. Like [`Self::load_kernal`]: in force at once
+    /// for reads, so the caller resets the C64 to boot it.
+    pub fn set_kernal_bytes(&mut self, data: &[u8]) -> Result<(), RomError> {
+        if data.len() != 0x2000 {
+            return Err(RomError::BadSize(data.len(), 0x2000));
+        }
+        self.ram[0xE000..=0xFFFF].copy_from_slice(data);
+        self.kernal_rom.copy_from_slice(data);
         Ok(())
     }
 
@@ -3208,6 +3221,7 @@ impl Machine {
     /// the bus — the sync point at the end of every instruction (Spec 871 D2).
     #[inline]
     pub(crate) fn catch_up_drives(&mut self, clk: u64) {
+        crate::drive::pair_feed_parallel(&mut self.drive8, &mut self.drive_b, self.cia2.old_pb);
         self.drive_c64_ref = crate::drive::pair_catch_up(
             &mut self.drive8,
             &mut self.drive_b,
@@ -3217,6 +3231,11 @@ impl Machine {
             self.cia2_pa_out,
         );
         crate::drive::pair_fold_into_iec(&self.drive8, &self.drive_b, &mut self.iec, self.cia2_pa_out);
+        // The parallel cable's FLAG2 edges from this catch-up (parallel.rs).
+        if crate::drive::pair_take_parallel_flags(&mut self.drive8, &mut self.drive_b) != 0 {
+            self.cia2.clk = clk;
+            self.cia2.set_flag();
+        }
         // Spec 873 §4 / 874 §5 — then the IEC devices; none attached = this one test.
         if !self.iec_devices.is_empty() {
             crate::iec_device::iec_devices_sync(&mut self.iec_devices, &mut self.iec, clk);

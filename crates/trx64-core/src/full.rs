@@ -24,7 +24,7 @@
 //!     (`drain_cia_int`).
 
 use crate::c64cia::{Cia1Ports, Cia2Ports};
-use crate::ciacore::{CiaCore, CIA_PRA};
+use crate::ciacore::{CiaCore, CIA_DDRB, CIA_ICR, CIA_PRA, CIA_PRB};
 use crate::cpu::Bus;
 use crate::sid::Sid6581;
 use crate::vic::VicII;
@@ -460,6 +460,9 @@ impl<'a> FullBus<'a> {
     /// transiently wedged the $04E2 BIT $DD00 / BVC handshake loop.
     #[inline]
     fn iec_catch_up_to(&mut self, target: u64) {
+        // The parallel cable (parallel.rs): the drives' `$1801` reads see the C64's
+        // port-B output as it stands (`parallel_cable_cpu_value`).
+        crate::drive::pair_feed_parallel(self.drive, self.drive_b, self.cia2.old_pb);
         // Feed the drive the current bus state so a `$1800` PB read during its
         // catch-up run sees the live C64-driven CLK/DATA/ATN lines. Also feed the
         // C64-side intent (cpu_bus) — constant across this catch-up — so a `$1800`
@@ -474,6 +477,38 @@ impl<'a> FullBus<'a> {
             self.drive_c64_ref,
             self.cia2_pa_out,
         );
+        self.take_parallel_flags();
+    }
+
+    /// The FLAG2 edges the cabled drives raised in the catch-up reach CIA2 now — the
+    /// C64 clock VICE's `ciacore_set_flag` lands at during its drive catch-up.
+    #[inline]
+    fn take_parallel_flags(&mut self) {
+        if crate::drive::pair_take_parallel_flags(self.drive, self.drive_b) != 0 {
+            self.cia2.clk = self.clk;
+            self.cia2.set_flag();
+        }
+    }
+
+    /// `parallel_cable_cpu_execute`: before a CIA2 port-B or ICR access with a cable
+    /// plugged in, catch the drives up to this cycle so their port A and FLAG edges are
+    /// current, and return the cable's value for `read_ciapb`. `None` = no cable.
+    #[inline]
+    fn parallel_execute(&mut self) -> Option<u8> {
+        crate::drive::pair_parallel_value(self.drive, self.drive_b, 0xff)?;
+        self.iec_catch_up_to(self.clk);
+        crate::drive::pair_parallel_value(self.drive, self.drive_b, self.cia2.old_pb)
+    }
+
+    /// After a CIA2 access with a cable plugged in: the drives take the new port-B
+    /// output (`store_ciapb` → `parallel_cable_cpu_write`), then the PC2 pulse
+    /// (`pulse_ciapc` → `parallel_cable_cpu_pulse` → VIA1 CB1 falling edge).
+    #[inline]
+    fn parallel_after(&mut self, pulse: bool) {
+        crate::drive::pair_feed_parallel(self.drive, self.drive_b, self.cia2.old_pb);
+        if pulse {
+            crate::drive::pair_parallel_pulse(self.drive, self.drive_b);
+        }
     }
 
     /// I/O read dispatch ($D000-$DFFF, IO config). Mirrors memory-bus.ts read().
@@ -542,14 +577,22 @@ impl<'a> FullBus<'a> {
                 // trace contract records that sample as an extra bus read of $DD00 ahead
                 // of the CPU's own load record.
                 let mut p = Cia2Ports::default();
-                if (addr & 0xf) as usize == CIA_PRA {
+                let reg = (addr & 0xf) as usize;
+                if reg == CIA_PRA {
                     self.iec_push_flush();
                     let pins = self.iec.iecbus_callback_read(self.clk);
                     self.read_side_effects.push((0xdd00, pins));
                     p.iec_pins = pins;
                 }
+                // c64cia2.c `read_ciapb` / `read_ciaicr` → `parallel_cable_cpu_execute`.
+                let cable = if reg == CIA_PRB || reg == CIA_ICR { self.parallel_execute() } else { None };
+                p.parallel = cable;
                 self.cia2.clk = self.clk;
-                self.cia2.read(&mut p, addr)
+                let v = self.cia2.read(&mut p, addr);
+                if cable.is_some() {
+                    self.parallel_after(p.pc_pulse);
+                }
+                v
             }
             // $DE00-$DFFF — cart IO1/IO2 (ts:407-410). The cart is consulted ONLY
             // when I/O is visible (guaranteed: io_read is reached only via the io
@@ -701,7 +744,15 @@ impl<'a> FullBus<'a> {
                 // changes the register (it goes to the glue with the bank change).
                 let ddr_change = (addr & 0xf) as usize == crate::ciacore::CIA_DDRA
                     && self.cia2.c_cia[crate::ciacore::CIA_DDRA] != value;
+                // c64cia2.c `store_ciapb` / `pulse_ciapc` → `parallel_cable_cpu_write` /
+                // `_pulse`, each of which catches the drives up first.
+                let reg = (addr & 0xf) as usize;
+                let cable = if reg == CIA_PRB || reg == CIA_DDRB { self.parallel_execute() } else { None };
+                self.cia2.clk = self.clk;
                 self.cia2.store(&mut p, addr, value);
+                if cable.is_some() {
+                    self.parallel_after(p.pc_pulse);
+                }
                 // c64cia2.c `store_ciapa`: a changed port-A output drives the VIC bank
                 // (read from `pa_out` by `vic_bank_base`) and the serial bus. The push is
                 // recorded BEFORE the originating store's own trace record.

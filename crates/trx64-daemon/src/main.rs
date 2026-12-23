@@ -6764,6 +6764,46 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_power", p, format!("DRIVE {unit} POWER"))
         }
+        // Fork, P4 — `parallel [unit] [standard|off]`: the user-port parallel cable.
+        "parallel" => {
+            let unit = rest.iter().find_map(|u| u.trim_start_matches("drive").parse::<u64>().ok()).unwrap_or(8);
+            let mut p = json!({ "unit": unit });
+            if let Some(c) = rest.iter().find(|t| t.parse::<u64>().is_err() && !t.starts_with("drive")) {
+                p["cable"] = json!(c.to_ascii_lowercase());
+            }
+            ("session/drive_parallel", p, format!("DRIVE {unit} PARALLEL CABLE"))
+        }
+        // Fork, P4 — `rom`, `rom kernal <path|default>`, `rom drive [unit] <path|default>`.
+        "rom" | "roms" => {
+            let target = rest.first().map(|t| t.to_ascii_lowercase());
+            match target.as_deref() {
+                None => ("session/rom", json!({}), "ROMS".to_string()),
+                Some("kernal" | "kernel") => {
+                    let path = arg.splitn(2, char::is_whitespace).nth(1).unwrap_or("").trim();
+                    if path.is_empty() {
+                        return Some(monitor_text(req, ROM_USAGE));
+                    }
+                    ("session/rom", json!({ "target": "kernal", "path": unquote_arg(path) }), "KERNAL ROM".to_string())
+                }
+                Some(t) if t.starts_with("drive") => {
+                    let mut it = arg.splitn(2, char::is_whitespace).nth(1).unwrap_or("").trim().to_string();
+                    let mut unit = t.trim_start_matches("drive").parse::<u64>().ok();
+                    if unit.is_none() {
+                        let first = it.split_whitespace().next().unwrap_or("");
+                        if let Ok(u) = first.parse::<u64>() {
+                            unit = Some(u);
+                            it = it[first.len()..].trim().to_string();
+                        }
+                    }
+                    let unit = unit.unwrap_or(8);
+                    if it.is_empty() {
+                        return Some(monitor_text(req, ROM_USAGE));
+                    }
+                    ("session/rom", json!({ "target": "drive", "unit": unit, "path": unquote_arg(&it) }), format!("DRIVE {unit} ROM"))
+                }
+                Some(_) => return Some(monitor_text(req, ROM_USAGE)),
+            }
+        }
         // `folder attach|detach …` is the folder device / SD2IEC on the bus. Bare `folder` and
         // `folder <unit>` are the monitor's own view and fall through to it.
         "folder" if matches!(rest.first().map(|t| t.to_ascii_lowercase()).as_deref(), Some("attach" | "detach")) => {
@@ -6825,6 +6865,22 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
         });
     }
     Some(monitor_text(req, &out))
+}
+
+/// Fork, P4 — the `rom` verb's usage.
+const ROM_USAGE: &str = "rom                         the ROMs in use (the ROM directory's, or yours)\n\
+rom kernal <path|default>   an 8 KiB C64 KERNAL (SpeedDOS, Dolphin DOS, ...) — power-cycles the C64\n\
+rom drive [unit] <path|default>   a 16/32 KiB 1541 DOS for the drive at unit (default 8) — power-cycles the C64\n\
+The choice is kept across power cycles. With a speeder, plug the cable in too: `parallel 8 standard`.";
+
+/// A path argument as typed, with one pair of surrounding quotes taken off.
+fn unquote_arg(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 const FOLDER_USAGE: &str = "folder attach <unit> <path> [ultimate|vice|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>]\n\
@@ -8041,6 +8097,103 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     }))
                 }
             }
+        }
+
+        // Fork, P4 — the user-port parallel cable at `unit` (VICE `Drive8ParallelCable`). With
+        // `cable` ("standard" | "none"/"off") it plugs the cable in or pulls it out, live;
+        // without, it reports. Only a 1541 board has the cable hook; another board keeps the
+        // setting and ignores it.
+        "session/drive_parallel" => {
+            let unit = match unit_param(&req.params) {
+                Ok(u) => u,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_parallel: {e}")),
+            };
+            let mut st = state.lock().unwrap();
+            let pos = match drive_position(&st, unit) {
+                Ok(p) => p,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_parallel: {e}")),
+            };
+            if let Some(c) = req.params.get("cable").and_then(|v| v.as_str()) {
+                let Some(kind) = trx64_core::parallel::ParallelCableKind::parse(c) else {
+                    return Response::err(id, -32602, format!("session/drive_parallel: unknown cable '{c}' (standard | off)"));
+                };
+                st.session.machine.drive_mut(pos).set_parallel_cable(kind);
+            }
+            let d = st.session.machine.drive(pos);
+            let board = d.board();
+            Response::ok(id, json!({
+                "unit": unit,
+                "cable": d.parallel_cable().name(),
+                "board": board.name(),
+                "active": d.parallel_cable() != trx64_core::parallel::ParallelCableKind::None && board == trx64_core::drive::Board::B1541,
+            }))
+        }
+
+        // Fork, P4 — ROMs of the user's choosing in place of the ROM directory's. `target`
+        // "kernal" (8 KiB) or "drive" (16/32 KiB 1541 DOS, `unit`), `path` a file or
+        // "default" / null for the directory's. The choice is session configuration (kept
+        // across power cycles); setting one power-cycles the machine so it boots on it.
+        // Without `target`: what is in use.
+        "session/rom" => {
+            let target = req.params.get("target").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
+            let mut st = state.lock().unwrap();
+            let report = |st: &State| {
+                let r = &st.session.custom_roms;
+                let name = |o: &Option<(String, Vec<u8>)>| o.as_ref().map(|(n, _)| json!(n)).unwrap_or(json!("default"));
+                json!({
+                    "kernal": name(&r.kernal),
+                    "drive8": name(&r.drive[0]),
+                    "driveB": name(&r.drive[1]),
+                    "romDir": rom_dir().display().to_string(),
+                })
+            };
+            let Some(target) = target else {
+                return Response::ok(id, report(&st));
+            };
+            let path = req.params.get("path").and_then(|v| v.as_str()).map(str::trim);
+            let image = match path {
+                None | Some("" | "default" | "none" | "off") => None,
+                Some(p) => match std::fs::read(p) {
+                    Ok(b) => Some((p.to_string(), b)),
+                    Err(e) => return Response::err(id, -32602, format!("session/rom: {p}: {e}")),
+                },
+            };
+            match target.as_str() {
+                "kernal" | "kernel" => {
+                    if let Some((_, b)) = &image {
+                        if b.len() != 0x2000 {
+                            return Response::err(id, -32602, format!("session/rom: a KERNAL is 8192 bytes, this file is {}", b.len()));
+                        }
+                    }
+                    st.session.custom_roms.kernal = image;
+                }
+                "drive" => {
+                    let unit = match unit_param(&req.params) {
+                        Ok(u) => u,
+                        Err(e) => return Response::err(id, -32602, format!("session/rom: {e}")),
+                    };
+                    let pos = match drive_position(&st, unit) {
+                        Ok(p) => p,
+                        Err(e) => return Response::err(id, -32602, format!("session/rom: {e}")),
+                    };
+                    if let Some((_, b)) = &image {
+                        if b.len() != 0x4000 && b.len() != 0x8000 {
+                            return Response::err(id, -32602, format!("session/rom: a 1541 DOS is 16384 or 32768 bytes, this file is {}", b.len()));
+                        }
+                    }
+                    let i = if pos == DrivePosition::A { 0 } else { 1 };
+                    st.session.custom_roms.drive[i] = image;
+                }
+                other => return Response::err(id, -32602, format!("session/rom: unknown target '{other}' (kernal | drive)")),
+            }
+            // The machine boots on the new set: the power-cycle composition (see
+            // `session/reset` cold). A ROM back to the default comes from the directory.
+            st.audio_epoch += 1;
+            if st.session.powered {
+                do_power_off(&mut st);
+                do_power_on(&mut st);
+            }
+            Response::ok(id, report(&st))
         }
 
         // Spec 871 — both drive positions' panels, A first: what `session/drive_status`

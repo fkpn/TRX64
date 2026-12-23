@@ -802,6 +802,8 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /joystick off|port1|port2   route WASD+Space to the joystick (off = type)
   /pad                 gamepads: ports, button map (/pad help)
   /shader              RetroArch .slangp shaders on the window (/shader help)
+  /parallel [unit] standard|off   user-port parallel cable (SpeedDOS, Dolphin DOS 2)
+  /rom [kernal|drive [unit]] <file|default>   your own KERNAL / 1541 DOS (power-cycles)
   /window              spawn the native emulator window
   /dump | /snapshot <path>   write a .c64re snapshot
   /restore | /undump | /loadsnapshot <path>   load a .c64re snapshot

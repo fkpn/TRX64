@@ -120,6 +120,7 @@ impl Bus1571<'_> {
     fn via1_with<R>(&mut self, f: impl FnOnce(&mut ViaContext, &mut Via1dBackend) -> R) -> R {
         self.via1.clk = self.clk();
         let mut b = Via1dBackend {
+            parallel: None,
             number: self.number,
             iecbus: &mut *self.iecbus,
             irq: &mut *self.via1_irq,
@@ -472,6 +473,7 @@ impl Drive1571 {
         self.via1.clk = 0;
         {
             let mut b = Via1dBackend {
+                parallel: None,
                 number,
                 iecbus: &mut self.iecbus,
                 irq: &mut self.via1_irq,
@@ -623,6 +625,7 @@ impl Drive1571 {
         self.via1.clk = clk;
         let number = self.number;
         let mut b = Via1dBackend {
+            parallel: None,
             number,
             iecbus: &mut self.iecbus,
             irq: &mut self.via1_irq,
@@ -735,6 +738,7 @@ impl Drive1571 {
     pub(crate) fn snapshot_via1<R>(&mut self, f: impl FnOnce(&mut ViaContext, &mut Via1dBackend) -> R) -> R {
         self.via1.clk = self.core.clk;
         let mut b = Via1dBackend {
+            parallel: None,
             number: self.number,
             iecbus: &mut self.iecbus,
             irq: &mut self.via1_irq,
@@ -994,6 +998,7 @@ mod tests {
         }
         fn with<R>(&mut self, f: impl FnOnce(&mut ViaContext, &mut Via1dBackend) -> R) -> R {
             let mut b = Via1dBackend {
+                parallel: None,
                 number: 0,
                 iecbus: &mut self.iec,
                 irq: &mut self.irq,
@@ -1032,7 +1037,7 @@ mod tests {
         assert_eq!(r.read(V_PRA), 0x5a);
         // The 1541's backend (no board) reads PA1-PA6 as 1.
         r.via.via[V_DDRA as usize] = 0;
-        let mut b = Via1dBackend { number: 0, iecbus: &mut r.iec, irq: &mut r.irq, board: None };
+        let mut b = Via1dBackend { number: 0, iecbus: &mut r.iec, irq: &mut r.irq, board: None, parallel: None };
         assert_eq!(viacore_read(&mut r.via, &mut b, V_PRA), 0xff);
     }
 

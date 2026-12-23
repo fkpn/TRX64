@@ -215,6 +215,8 @@ struct DriveBus<'a> {
     /// built with (unit − 8). It sets the device-ID jumper bits VIA1 port B reads
     /// (`(number << 5) & 0x60`) and the IEC bus slot (`number + 8`). Spec 870 D4.
     number: usize,
+    /// The user-port parallel cable on VIA1 port A (parallel.rs).
+    parallel: &'a mut crate::parallel::ParallelCable,
 }
 
 impl<'a> DriveBus<'a> {
@@ -262,6 +264,7 @@ impl<'a> DriveBus<'a> {
             iecbus: self.via1_iecbus,
             irq: self.via1_irq,
             board: None,
+            parallel: Some(&mut *self.parallel),
         };
         f(self.via1, &mut backend)
     }
@@ -605,6 +608,10 @@ pub struct Drive1541 {
     pub rotation: Rotation,
 
     // ── Spec 870 — the drive as a part ──────────────────────────────────────
+    /// The user-port parallel cable on VIA1 port A (parallel.rs, a 1541 only). The
+    /// cable kind is part of the drive's configuration ([`DrivePart`]); the C64 side
+    /// feeds `cpu_value` before each catch-up and takes the FLAG edges after it.
+    parallel: crate::parallel::ParallelCable,
     /// D1 — power. Off: not clocked, not on the IEC bus. Default on.
     powered: bool,
     /// D2 — the drive's own reset input held low. Not clocked, not on the bus.
@@ -741,6 +748,7 @@ impl Drive1541 {
             disk_synced_gen: 0,
             disk_write_unreported: false,
             rotation: Rotation::new(),
+            parallel: crate::parallel::ParallelCable::default(),
             powered: true,
             reset_held: false,
             stopped: false,
@@ -1482,6 +1490,9 @@ impl Drive1541 {
         self.via1 = new_via1_ctx();
         self.via1_irq = Via1Irq::new();
         self.via1_iecbus = IecbusT::new_power_on();
+        // The reset VIA's port A is all inputs: the drive lets go of the cable.
+        self.parallel.drive_value = 0xff;
+        self.parallel.flags = 0;
         {
             self.via1.clk = 0;
             let mut backend = Via1dBackend {
@@ -1489,6 +1500,7 @@ impl Drive1541 {
                 iecbus: &mut self.via1_iecbus,
                 irq: &mut self.via1_irq,
                 board: None,
+                parallel: Some(&mut self.parallel),
             };
             viacore::viacore_reset(&mut self.via1, &mut backend);
         }
@@ -1642,9 +1654,57 @@ impl Drive1541 {
             iecbus: &mut self.via1_iecbus,
             irq: &mut self.via1_irq,
             board: None,
+            parallel: Some(&mut self.parallel),
         };
         viacore::run_pending_alarms(&mut self.via1, &mut backend, clk, 0);
         viacore::viacore_signal(&mut self.via1, &mut backend, crate::iec::VIA_SIG_CA1, sig);
+    }
+
+    // ── the user-port parallel cable (parallel.rs) ──────────────────────────────
+
+    /// The cable plugged into VIA1 port A.
+    pub fn parallel_cable(&self) -> crate::parallel::ParallelCableKind {
+        self.parallel.kind
+    }
+
+    /// Plug a cable in or pull it out. The drive's end starts out driving what VIA1
+    /// port A outputs now (VICE `undump_pra` → `parallel_cable_drive_write`).
+    pub fn set_parallel_cable(&mut self, kind: crate::parallel::ParallelCableKind) {
+        self.parallel.kind = kind;
+        self.parallel.flags = 0;
+        self.parallel.drive_value = (self.via1.via[viacore::VIA_PRA] | !self.via1.via[viacore::VIA_DDRA]) & 0xff;
+    }
+
+    /// The cable as this drive's end takes part in it: a 1541 with a cable that is
+    /// powered and not held. A 1570/1571/1581 board has no cable hook yet.
+    #[inline]
+    pub(crate) fn parallel_active(&self) -> bool {
+        self.parallel.connected()
+            && self.board_1571.is_none()
+            && self.board_1581.is_none()
+            && self.powered
+            && !self.reset_held
+    }
+
+    /// C64 PC2 → VIA1 CB1: the falling edge `parallel_cable_cpu_pulse` signals
+    /// (`viacore_signal(via1d1541, VIA_SIG_CB1, VIA_SIG_FALL)`), at the drive clock the
+    /// catch-up reached. A stopped drive's VIA is not clocked and latches nothing.
+    pub(crate) fn parallel_cb1_fall(&mut self) {
+        if !self.parallel_active() || self.stopped {
+            return;
+        }
+        let clk = self.drive_clk;
+        let dnr = self.dnr();
+        self.via1.clk = clk;
+        let mut backend = Via1dBackend {
+            number: dnr,
+            iecbus: &mut self.via1_iecbus,
+            irq: &mut self.via1_irq,
+            board: None,
+            parallel: Some(&mut self.parallel),
+        };
+        viacore::run_pending_alarms(&mut self.via1, &mut backend, clk, 0);
+        viacore::viacore_signal(&mut self.via1, &mut backend, viacore::VIA_SIG_CB1, viacore::VIA_SIG_FALL);
     }
 
     /// Reset PC from the ROM vector (re-read). Returns the resolved PC.
@@ -1735,6 +1795,7 @@ impl Drive1541 {
             cpu_last_data: &mut self.cpu_last_data,
             pending_set_overflow: false,
             number: dnr,
+            parallel: &mut self.parallel,
         };
         // Run whole instructions while the drive clock is behind the stop target
         // (VICE drivecpu.c:393 — `while (*clk_ptr < stop_clk)`). Once `reset_pending`
@@ -1977,6 +2038,7 @@ impl Drive1541 {
             iecbus: &mut self.via1_iecbus,
             irq: &mut self.via1_irq,
             board: None,
+            parallel: Some(&mut self.parallel),
         };
         f(&mut self.via1, &mut backend)
     }
@@ -2015,6 +2077,7 @@ impl Drive1541 {
             atn_stop_origin: self.atn_stop_origin,
             atn_stop_latest: self.atn_stop_latest,
             board_type: self.board().name().parse().unwrap_or(1541),
+            parallel_cable: self.parallel.connected(),
         }
     }
 
@@ -2048,6 +2111,11 @@ impl Drive1541 {
         self.unit_jumpers = p.unit_jumpers;
         self.atn_stop_origin = p.atn_stop_origin;
         self.atn_stop_latest = p.atn_stop_latest;
+        self.set_parallel_cable(if p.parallel_cable {
+            crate::parallel::ParallelCableKind::Standard
+        } else {
+            crate::parallel::ParallelCableKind::None
+        });
         Ok(())
     }
 
@@ -2366,6 +2434,10 @@ pub struct DrivePart {
     /// machine without a 1581 is the tree it was.
     #[serde(default = "board_type_1541", skip_serializing_if = "is_board_1541")]
     pub board_type: u16,
+    /// The standard user-port parallel cable is plugged into this drive. Absent (and not
+    /// written when off): no cable, so older checkpoints restore as they were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel_cable: bool,
 }
 
 fn board_type_1541() -> u16 {
@@ -2388,6 +2460,7 @@ impl Default for DrivePart {
             atn_stop_origin: None,
             atn_stop_latest: 0,
             board_type: 1541,
+            parallel_cable: false,
         }
     }
 }
@@ -2444,6 +2517,53 @@ pub fn pair_slot_types(a: &Drive1541, b: &Drive1541, sa: Option<usize>, sb: Opti
     if let Some(s) = sb {
         iec.set_slot_type(s, b.board_type());
     }
+}
+
+/// The parallel cable as both positions take part in it, or `None` when neither does.
+/// `cpu_value` is the C64's CIA2 port-B output.
+#[inline]
+pub fn pair_parallel_value(a: &Drive1541, b: &Drive1541, cpu_value: u8) -> Option<u8> {
+    let (pa, pb) = (a.parallel_active(), b.parallel_active());
+    if !pa && !pb {
+        return None;
+    }
+    let mut v = cpu_value;
+    if pa {
+        v &= a.parallel.drive_value;
+    }
+    if pb {
+        v &= b.parallel.drive_value;
+    }
+    Some(v)
+}
+
+/// Feed each cabled drive the C64's port-B output and the other drive's port-A output,
+/// so a `$1801` read inside the coming catch-up sees the cable as it stands.
+#[inline]
+pub fn pair_feed_parallel(a: &mut Drive1541, b: &mut Drive1541, cpu_value: u8) {
+    let (pa, pb) = (a.parallel_active(), b.parallel_active());
+    if !pa && !pb {
+        return;
+    }
+    let av = if pa { a.parallel.drive_value } else { 0xff };
+    let bv = if pb { b.parallel.drive_value } else { 0xff };
+    a.parallel.cpu_value = cpu_value;
+    a.parallel.others = bv;
+    b.parallel.cpu_value = cpu_value;
+    b.parallel.others = av;
+}
+
+/// Take the FLAG2 edges both drives raised (the caller signals CIA2's FLAG once if any).
+#[inline]
+pub fn pair_take_parallel_flags(a: &mut Drive1541, b: &mut Drive1541) -> u32 {
+    a.parallel.take_flags() + b.parallel.take_flags()
+}
+
+/// C64 PC2 pulse → VIA1 CB1 of every cabled drive.
+#[inline]
+pub fn pair_parallel_pulse(a: &mut Drive1541, b: &mut Drive1541) {
+    a.parallel_cb1_fall();
+    b.parallel_cb1_fall();
 }
 
 /// Spec 871 D2 — catch both drives up to the C64-clock `target` and put their port-B
@@ -2704,6 +2824,7 @@ mod tests {
                 cpu_last_data: &mut d.cpu_last_data,
                 pending_set_overflow: false,
                 number: 0,
+                parallel: &mut d.parallel,
             };
             bus.write(0x0010, 0xAB);
 
@@ -2755,6 +2876,7 @@ mod tests {
             cpu_last_data: &mut d.cpu_last_data,
             pending_set_overflow: false,
             number: 0,
+            parallel: &mut d.parallel,
         };
 
         // VIA1: write the DDRB latch through the base window, read it back through
@@ -2800,6 +2922,7 @@ mod tests {
             cpu_last_data: &mut d.cpu_last_data,
             pending_set_overflow: false,
             number: 0,
+            parallel: &mut d.parallel,
         };
         // The FIRST $1800 PB write fires store_prb (composed out 0xff != oldpb 0,
         // the power-on reset value) and folds the drive's own pull into the iecbus:
@@ -2853,6 +2976,7 @@ mod tests {
             cpu_last_data: &mut d.cpu_last_data,
             pending_set_overflow: false,
             number: 0,
+            parallel: &mut d.parallel,
         };
         assert_eq!(
             bus.read(0x1C0C),
@@ -3065,6 +3189,7 @@ mod tests {
             cpu_last_data: &mut d.cpu_last_data,
             pending_set_overflow: false,
             number: 0,
+            parallel: &mut d.parallel,
         };
         assert_eq!(bus.read(0xC010), 0xEA);
     }

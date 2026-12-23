@@ -84,6 +84,40 @@ pub struct Session {
     /// [`Self::boot`] / [`Self::power_on`]; the 1581 DOS is then looked up per file in
     /// these as well (issue #4: it often sits in another directory than the KERNAL).
     pub rom_dirs: Vec<std::path::PathBuf>,
+    /// Fork, P4 — ROMs the user chose in place of the ROM directory's, kept across power
+    /// cycles (session configuration, like the model).
+    pub custom_roms: CustomRoms,
+    /// Fork, P4 — the user-port parallel cable at positions A and B across a power cycle:
+    /// the cable stays plugged in when the C64 is switched off.
+    pub parallel_held: [trx64_core::parallel::ParallelCableKind; 2],
+}
+
+/// Fork, P4 — ROM images the user chose (`None` = the ROM directory's).
+#[derive(Clone, Debug, Default)]
+pub struct CustomRoms {
+    /// An 8 KiB C64 KERNAL (SpeedDOS, Dolphin DOS, ...).
+    pub kernal: Option<(String, Vec<u8>)>,
+    /// A 16 or 32 KiB 1541 DOS for positions A and B.
+    pub drive: [Option<(String, Vec<u8>)>; 2],
+}
+
+impl CustomRoms {
+    /// Put the chosen ROMs into a machine `boot_from_dir` just built and bring them into
+    /// force: the C64 cold-resets into its KERNAL, each powered 1541 powers on with its DOS.
+    pub fn apply(&self, machine: &mut Machine) {
+        if let Some((_, k)) = &self.kernal {
+            if machine.set_kernal_bytes(k).is_ok() {
+                machine.cold_reset();
+            }
+        }
+        for (i, r) in self.drive.iter().enumerate() {
+            let Some((_, r)) = r else { continue };
+            let d = if i == 0 { &mut machine.drive8 } else { &mut machine.drive_b };
+            if d.set_rom_1541(r).is_ok() && d.powered() {
+                d.power_on_reset();
+            }
+        }
+    }
 }
 
 /// Trace bookkeeping for an active `.c64retrace` capture.
@@ -218,6 +252,8 @@ impl Session {
             fdc_held: [None, None],
             model,
             rom_dirs: Vec::new(),
+            custom_roms: CustomRoms::default(),
+            parallel_held: Default::default(),
         }
     }
 
@@ -227,6 +263,7 @@ impl Session {
     /// live). The run loop is started separately by the daemon/UI.
     pub fn boot(&mut self, rom_dir: &std::path::Path) -> Result<(), trx64_core::RomError> {
         self.machine.boot_from_dir(rom_dir)?;
+        self.custom_roms.apply(&mut self.machine);
         self.machine.find_1581_dos(&self.rom_dirs);
         self.machine.find_1571_dos(&self.rom_dirs);
         self.machine.find_1570_dos(&self.rom_dirs);
@@ -249,6 +286,9 @@ impl Session {
         }
         let mut machine = Machine::new_with_model(self.model);
         machine.boot_from_dir(rom_dir)?;
+        self.custom_roms.apply(&mut machine);
+        machine.drive8.set_parallel_cable(self.parallel_held[0]);
+        machine.drive_b.set_parallel_cable(self.parallel_held[1]);
         machine.find_1581_dos(&self.rom_dirs);
         machine.find_1571_dos(&self.rom_dirs);
         machine.find_1570_dos(&self.rom_dirs);
@@ -357,6 +397,7 @@ impl Session {
         self.inserted_disk_unreported = [unreported_a, unreported_b];
         self.drive_b_state = Some((self.machine.drive_b.unit_jumpers(), self.machine.drive_b.powered()));
         self.drive_types = Some([self.machine.drive8.board(), self.machine.drive_b.board()]);
+        self.parallel_held = [self.machine.drive8.parallel_cable(), self.machine.drive_b.parallel_cable()];
         self.iec_devices_held = self.machine.take_iec_devices();
         self.fdc_held = self.machine.take_fdc_controllers();
         self.machine = Machine::new_with_model(self.model);

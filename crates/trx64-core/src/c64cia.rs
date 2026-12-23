@@ -11,9 +11,16 @@
 //! port B are the user port. The interrupt pin is the CPU's NMI. FLAG is user-port pin
 //! B, SP/CNT the user port.
 //!
-//! **What is not connected here**, and so takes VICE's "nothing attached" path: the user
-//! port (`read_userport_*` return their argument, `store_userport_*` go nowhere), the
-//! datasette, a parallel cable (`parallel_cable_cpu_execute`), the burst modification
+//! **The parallel cable** (parallel.rs, VICE `c64parallel.c`): with a cabled drive the
+//! full bus catches the drives up before a port-B or ICR access, hands the cable's value
+//! in through [`Cia2Ports::parallel`] for `read_ciapb`, and takes the PC2 pulse
+//! (`pulse_ciapc`) back out through [`Cia2Ports::pc_pulse`] to signal the drive's CB1.
+//! The CIA's port-B output (`old_pb`, what `store_ciapb` hands the cable) is fed to the
+//! drives before each catch-up.
+//!
+//! **What is not connected here**, and so takes VICE's "nothing attached" path: the rest
+//! of the user port (`read_userport_*` return their argument, `store_userport_*` go
+//! nowhere), the datasette, the burst modification
 //! (`burst_mod` stays `BURST_MOD_NONE`, so `read_ciaicr` / `read_sdr` / `store_sdr` do not
 //! run the drives), joyport output devices (`store_joyport_dig`), the shift-lock key
 //! (`keyboard_get_shiftlock` = 0) and the light pen (`vicii_set_light_pen`: the VIC here
@@ -272,6 +279,12 @@ pub struct Cia2Ports {
     /// An `undump_ciapa` a snapshot restore made: the composed output to put back on the
     /// VIC bank and the serial bus (c64cia2.c:172-182).
     pub pa_undump: Option<u8>,
+    /// `parallel_cable_value` as the bus sampled it for this access, when a cable is
+    /// plugged in (parallel.rs); `None` = nothing on the user port's port B.
+    pub parallel: Option<u8>,
+    /// `pulse_ciapc` happened in this access: PC2 pulsed low, for the bus to pass to the
+    /// cable's drive end (VIA1 CB1).
+    pub pc_pulse: bool,
 }
 
 impl CiaBackend for Cia2Ports {
@@ -305,9 +318,16 @@ impl CiaBackend for Cia2Ports {
         }
         value
     }
+    /// c64cia2.c:245-249 `pulse_ciapc` → `store_userport_pbx(old_pb, USERPORT_PULSE)` →
+    /// `parallel_cable_cpu_pulse`: the bus signals it after the access.
+    fn pulse_pc(&mut self, _rclk: u64, _pins: &CiaPins) {
+        self.pc_pulse = true;
+    }
     /// c64cia2.c:228-236 `read_ciapb`.
     fn read_pb(&mut self, pins: &CiaPins) -> u8 {
-        let byte: u8 = 0xff; // read_userport_pbx(0xff): nothing attached
+        // read_userport_pbx(0xff) = parallel_cable_cpu_read(0xff) = 0xff & cable value,
+        // or 0xff with nothing attached.
+        let byte: u8 = self.parallel.unwrap_or(0xff);
         (byte & !pins.c_cia[CIA_DDRB]) | (pins.c_cia[CIA_PRB] & pins.c_cia[CIA_DDRB])
     }
 }

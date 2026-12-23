@@ -53,6 +53,21 @@ struct Cli {
     #[arg(long, value_name = "FILE.slangp")]
     shader: Option<PathBuf>,
 
+    /// An 8 KiB C64 KERNAL in place of the ROM directory's (fork, P4), e.g. SpeedDOS or
+    /// Dolphin DOS. Live: `/rom kernal <file>`.
+    #[arg(long, value_name = "FILE")]
+    kernal: Option<PathBuf>,
+
+    /// A 16/32 KiB 1541 DOS for drive 8 in place of the ROM directory's (fork, P4).
+    /// Live: `/rom drive 8 <file>`.
+    #[arg(long, value_name = "FILE")]
+    drive_rom: Option<PathBuf>,
+
+    /// Plug the user-port parallel cable into drive 8 (fork, P4): SpeedDOS, Dolphin DOS 2,
+    /// Professional DOS. Live: `/parallel 8 standard|off`.
+    #[arg(long, default_value_t = false)]
+    parallel_cable: bool,
+
     /// ROM directory (KERNAL/BASIC/CHARGEN + 1541). Defaults to
     /// $C64RE_ROOT/resources/roms (matching the daemon's resolution).
     #[arg(long)]
@@ -583,6 +598,27 @@ fn main() {
                 s.fullscreen = true;
             }
         });
+    }
+
+    // Fork, P4: ROMs of the user's choosing and the parallel cable. The cable goes in
+    // first: a ROM change power-cycles the machine, and the cable stays plugged in.
+    if cli.parallel_cable {
+        if let Err(e) = engine.rpc("session/drive_parallel", serde_json::json!({ "unit": 8, "cable": "standard" })) {
+            eprintln!("--parallel-cable: {e}");
+            std::process::exit(2);
+        }
+    }
+    for (flag, target, path) in [("--kernal", "kernal", &cli.kernal), ("--drive-rom", "drive", &cli.drive_rom)] {
+        if let Some(p) = path {
+            let params = serde_json::json!({ "target": target, "unit": 8, "path": p.to_string_lossy() });
+            if let Err(e) = engine.rpc("session/rom", params) {
+                eprintln!("{flag}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if cli.kernal.is_some() || cli.drive_rom.is_some() {
+        let _ = engine.exec_line("/run");
     }
 
     // Fork, P3: a shader preset from the command line (the window loads it).

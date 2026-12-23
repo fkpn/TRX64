@@ -2398,6 +2398,10 @@ pub struct Via1dBackend<'a> {
     /// direction. `None` on a 1541 and a 1581 (`dc->type` is neither 1570 nor 1571): every
     /// hook below then takes the 1541's branch, unchanged.
     pub board: Option<Board1571Link<'a>>,
+    /// The user-port parallel cable on port A (`dc->parallel_cable`, parallel.rs). `None`
+    /// where the caller does not hand the cable (a 1570/1571 board); a 1541 with no cable
+    /// hands one whose `kind` is `None`. Either way port A then reads as nothing attached.
+    pub parallel: Option<&'a mut crate::parallel::ParallelCable>,
 }
 
 /// The unit's parts the 1570/1571 branches of via1d1541.c touch, borrowed from the board
@@ -2468,13 +2472,17 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
     }
 
     // PORT OF: via1d1541.ts:482-530 (store_pra — static).
-    // The 1541 (default) branch has NO parallel cable installed, so store_pra
-    // takes the `DRIVE_PC_*` switch's empty default and is a no-op. The parallel-cable
-    // branches are not in TRX64 (they would need a parallel-cable port); the 1570/1571
-    // branch (Spec 924) is the one below, taken when the board hands a link.
-    fn store_pra(&mut self, ctx: &mut ViaContext, byte: u8, oldpa: u8, _addr: usize) {
-        // A 1541 or 1581 (no link), dc.parallel_cable == DRIVE_PC_NONE → default case → no
-        // action.
+    // A 1541 with the standard parallel cable takes the `DRIVE_PC_STANDARD` case:
+    // `parallel_cable_drive_write(cable, byte, (addr == VIA_PRA && (PCR & 0xe) == 0xa)
+    // ? PARALLEL_WRITE_HS : PARALLEL_WRITE, number)`. With no cable the switch's default
+    // is a no-op. The 1570/1571 branch (Spec 924) is the one below, taken when the board
+    // hands a link.
+    fn store_pra(&mut self, ctx: &mut ViaContext, byte: u8, oldpa: u8, addr: usize) {
+        if self.board.is_none() {
+            if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.connected()) {
+                p.drive_write(byte, crate::parallel::via1_pra_handshake(addr, ctx.via[VIA_PCR]));
+            }
+        }
         // via1d1541.c:141-165 — the 1570/1571 branch, on change only: PA5 the 2 MHz
         // switch, PA2 the side, PA1 the fast-serial direction.
         if let Some(b) = self.board.as_mut() {
@@ -2494,6 +2502,13 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
     // PORT OF: via1d1541.c:112-139 undump_pra — the 1570/1571 branch: a restore puts the
     // 2 MHz switch and the side back from the PA output byte.
     fn undump_pra(&mut self, ctx: &mut ViaContext, byte: u8) {
+        // via1d1541.c:118-126 — a cabled 1541 puts its port-A output back on the cable
+        // (`parallel_cable_drive_write(..., PARALLEL_WRITE, number)`, no handshake).
+        if self.board.is_none() {
+            if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.connected()) {
+                p.drive_write(byte, false);
+            }
+        }
         if let Some(b) = self.board.as_mut() {
             let clk = ctx.clk;
             b.drivesync_set_1571(clk, byte & 0x20 != 0);
@@ -2576,7 +2591,7 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
     }
 
     // PORT OF: via1d1541.ts:687-735 (read_pra — static).
-    fn read_pra(&mut self, ctx: &ViaContext, _addr: usize) -> Option<u8> {
+    fn read_pra(&mut self, ctx: &ViaContext, addr: usize) -> Option<u8> {
         // via1d1541.c:290-306 — a 1570/1571: PA0 is the track-0 sensor (0 at half-track
         // 2), PA7 is byte-ready (0 while the level is set), PA1-PA6 read 0 as inputs.
         if let Some(b) = self.board.as_mut() {
@@ -2586,7 +2601,15 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
             return Some((tmp & !ctx.via[VIA_DDRA]) | (ctx.via[VIA_PRA] & ctx.via[VIA_DDRA]));
         }
         // dc.type == DRIVE_TYPE_1541 (not 1570/1571/1571CR) → skip the rotation
-        // branch. dc.parallel_cable == DRIVE_PC_NONE → switch default:
+        // branch. dc.parallel_cable == DRIVE_PC_STANDARD → the cable's wired-AND, as is
+        // (VICE does not mix in the port-A latch), with FLAG raised on a handshake access
+        // (`handshake = !peek && addr == VIA_PRA && (PCR & 0xe) == 0xa`; a peek never
+        // reaches this hook — `viacore_peek_no_hooks`).
+        if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.connected()) {
+            let hs = crate::parallel::via1_pra_handshake(addr, ctx.via[VIA_PCR]);
+            return Some(p.drive_read(hs));
+        }
+        // dc.parallel_cable == DRIVE_PC_NONE → switch default:
         // VICE:727-729 — (PRA & DDRA) | (0xff & ~DDRA).
         let byte = ((ctx.via[VIA_PRA] & ctx.via[VIA_DDRA]) | (0xff & !ctx.via[VIA_DDRA])) & 0xff;
         Some(byte)
