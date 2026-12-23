@@ -4,6 +4,7 @@
 //!
 //!   cargo run --release -p trx64-cli --example pacing_probe -- --rom-dir <roms> [--seconds 10]
 //!       [--sync vrr|vsync|timer] [--model c64-ntsc] [--backend auto|dx12|vulkan]
+//!       [--fullscreen borderless|exclusive] [--list-modes]
 //!
 //! On a G-Sync/FreeSync display in `vrr` mode, "shown" should read ~19.950 ms (50.125 Hz)
 //! for PAL and ~16.715 ms (59.826 Hz) for NTSC, with a spread well under a millisecond.
@@ -36,10 +37,54 @@ struct Probe {
     audio: Option<trx64_cli::audio::AudioOutput>,
     until: Instant,
     seconds: u64,
+    list_modes: bool,
+}
+
+/// Which modes each monitor offers, and which one exclusive fullscreen would take.
+fn list_modes(el: &ActiveEventLoop) {
+    for m in el.available_monitors() {
+        let modes: Vec<trx64_cli::display::ModeInfo> = m
+            .video_modes()
+            .map(|v| trx64_cli::display::ModeInfo {
+                width: v.size().width,
+                height: v.size().height,
+                refresh_mhz: v.refresh_rate_millihertz(),
+                bit_depth: v.bit_depth(),
+            })
+            .collect();
+        let cur = (m.size().width, m.size().height);
+        let mut rates: Vec<u32> = modes.iter().filter(|x| (x.width, x.height) == cur).map(|x| x.refresh_mhz).collect();
+        rates.sort_unstable();
+        rates.dedup();
+        println!(
+            "{}: {}×{} @ {:?} mHz now; refresh rates at this size (mHz): {:?}",
+            m.name().unwrap_or_default(),
+            cur.0,
+            cur.1,
+            m.refresh_rate_millihertz(),
+            rates
+        );
+        for (label, hz) in [("PAL", 985_248.0 / 19_656.0), ("NTSC", 1_022_730.0 / 17_095.0)] {
+            match trx64_cli::display::pick_exclusive_mode(&modes, cur, hz) {
+                Some(i) => println!(
+                    "  {label}: exclusive → {}×{} @ {:.3} Hz",
+                    modes[i].width,
+                    modes[i].height,
+                    modes[i].refresh_mhz as f64 / 1000.0
+                ),
+                None => println!("  {label}: no mode within 1% → borderless"),
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<Ev> for Probe {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.list_modes {
+            list_modes(el);
+            el.exit();
+            return;
+        }
         if self.window.is_some() {
             return;
         }
@@ -109,6 +154,8 @@ fn main() {
     let backend = arg(&args, "--backend").and_then(|s| trx64_gpu::BackendPref::parse(&s)).unwrap_or(trx64_gpu::BackendPref::Auto);
     let model_name = arg(&args, "--model").unwrap_or_else(|| "c64-pal".into());
     let model = trx64_core::model::resolve(&model_name).unwrap_or_else(|e| panic!("{e}"));
+    let fullscreen = arg(&args, "--fullscreen").and_then(|s| trx64_cli::display::FullscreenKind::parse(&s));
+    let list_modes = args.iter().any(|a| a == "--list-modes");
 
     let engine = trx64_cli::boot_engine_with_model(&rom_dir, model).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -119,7 +166,12 @@ fn main() {
         s.renderer = RendererKind::Gpu;
         s.sync = sync;
         s.backend = backend;
+        if let Some(k) = fullscreen {
+            s.fullscreen_kind = k;
+            s.fullscreen = true;
+        }
     });
+
 
     let event_loop = EventLoop::<Ev>::with_user_event().build().expect("event loop");
     let mut probe = Probe {
@@ -130,11 +182,15 @@ fn main() {
         audio: None,
         until: Instant::now() + Duration::from_secs(seconds),
         seconds,
+        list_modes,
     };
     let t0 = Instant::now();
     let c0 = trx64_daemon::machine_model(engine.shared_state()).timing;
     let clk0 = engine.snapshot().c64_cycles;
     event_loop.run_app(&mut probe).expect("run");
+    if list_modes {
+        return;
+    }
     let secs = t0.elapsed().as_secs_f64();
     let clk1 = engine.snapshot().c64_cycles;
 

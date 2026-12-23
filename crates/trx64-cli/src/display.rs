@@ -36,6 +36,65 @@ impl RendererKind {
     }
 }
 
+/// What fullscreen means for this window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenKind {
+    /// A borderless window over the whole monitor, at the desktop's mode. The right
+    /// choice with VRR: the display follows the C64 whatever the desktop's refresh.
+    Borderless,
+    /// Switch the monitor to a video mode at the C64's rate (50 Hz PAL, 59.94/60 Hz
+    /// NTSC). For displays WITHOUT VRR: with `/display sync vsync` the display then is
+    /// the emulation's clock, so every frame is shown exactly once without tearing.
+    Exclusive,
+}
+
+impl FullscreenKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "borderless" | "windowed" => Some(FullscreenKind::Borderless),
+            "exclusive" => Some(FullscreenKind::Exclusive),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            FullscreenKind::Borderless => "borderless",
+            FullscreenKind::Exclusive => "exclusive",
+        }
+    }
+}
+
+/// A video mode a monitor offers (from winit's `video_modes`, flattened for testing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub bit_depth: u16,
+}
+
+/// The exclusive-fullscreen mode for a machine running at `target_hz`: the monitor's
+/// mode whose refresh is within 1% of it (PAL 50.12 → 50 Hz; NTSC 59.83 → 59.94 or
+/// 60 Hz). Among those: the monitor's current resolution first (no rescaling by the
+/// display), then the closest refresh, the deepest colour, the largest size. `None`
+/// when the monitor has no such mode.
+pub fn pick_exclusive_mode(modes: &[ModeInfo], current: (u32, u32), target_hz: f64) -> Option<usize> {
+    let off = |m: &ModeInfo| ((m.refresh_mhz as f64 / 1000.0 - target_hz) / target_hz).abs();
+    modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.refresh_mhz > 0 && off(m) <= 0.01)
+        .min_by(|(_, a), (_, b)| {
+            let native = |m: &ModeInfo| (m.width, m.height) != current; // false sorts first
+            native(a)
+                .cmp(&native(b))
+                .then(off(a).total_cmp(&off(b)))
+                .then(b.bit_depth.cmp(&a.bit_depth))
+                .then((b.width as u64 * b.height as u64).cmp(&(a.width as u64 * a.height as u64)))
+        })
+        .map(|(i, _)| i)
+}
+
 /// Everything the user can choose about the picture and its timing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplaySettings {
@@ -46,6 +105,10 @@ pub struct DisplaySettings {
     pub filter: trx64_gpu::Filter,
     /// Use the C64's true pixel aspect (PAL 0.9365, NTSC 0.75) instead of square pixels.
     pub true_aspect: bool,
+    /// What Alt+Enter and `/display fullscreen on` switch to.
+    pub fullscreen_kind: FullscreenKind,
+    /// The window should be fullscreen (the window follows this; Alt+Enter flips it).
+    pub fullscreen: bool,
 }
 
 impl Default for DisplaySettings {
@@ -57,6 +120,8 @@ impl Default for DisplaySettings {
             scale: trx64_gpu::Scale::Fit,
             filter: trx64_gpu::Filter::SharpBilinear,
             true_aspect: false,
+            fullscreen_kind: FullscreenKind::Borderless,
+            fullscreen: false,
         }
     }
 }
@@ -136,6 +201,27 @@ pub fn apply_verb(shared: &DisplayShared, args: &[&str]) -> Result<Option<String
             shared.update(|s| s.true_aspect = v);
             format!("aspect → {}", if v { "true (4:3 CRT)" } else { "square pixels" })
         }
+        "fullscreen" | "fs" => {
+            let v = value.to_ascii_lowercase();
+            match v.as_str() {
+                "off" | "window" => {
+                    shared.update(|s| s.fullscreen = false);
+                    "fullscreen → off".to_string()
+                }
+                "on" => {
+                    let s = shared.update(|s| s.fullscreen = true);
+                    format!("fullscreen → on ({})", s.fullscreen_kind.name())
+                }
+                _ => {
+                    let k = FullscreenKind::parse(&v).ok_or("display fullscreen: borderless | exclusive | on | off")?;
+                    shared.update(|s| {
+                        s.fullscreen_kind = k;
+                        s.fullscreen = true;
+                    });
+                    format!("fullscreen → {}", k.name())
+                }
+            }
+        }
         other => return Err(format!("display: unknown setting `{other}` — see `/display help`")),
     };
     Ok(Some(msg))
@@ -149,6 +235,10 @@ pub const HELP: &str = "\
 /display scale integer|fit     whole-number scaling or largest fit
 /display filter nearest|sharp  nearest neighbour or sharp-bilinear
 /display aspect true|square    C64 pixel aspect on a 4:3 CRT, or square pixels
+/display fullscreen borderless|exclusive|on|off
+                               borderless: desktop mode (use with VRR) · exclusive: switch the
+                               monitor to 50 Hz (PAL) / 59.94-60 Hz (NTSC) — for displays without
+                               VRR, together with `sync vsync`. Alt+Enter toggles.
 (renderer and graphics API are chosen at launch: --renderer gpu|soft, --gpu-backend)";
 
 #[cfg(test)]
@@ -169,6 +259,59 @@ mod tests {
         assert_eq!(s.scale, trx64_gpu::Scale::Integer);
         assert_eq!(s.filter, trx64_gpu::Filter::Nearest);
         assert!(s.true_aspect);
+    }
+
+    fn mode(width: u32, height: u32, hz: f64, bit_depth: u16) -> ModeInfo {
+        ModeInfo { width, height, refresh_mhz: (hz * 1000.0).round() as u32, bit_depth }
+    }
+
+    #[test]
+    fn exclusive_picks_50_hz_for_pal_at_the_native_resolution() {
+        let modes = [
+            mode(2560, 1440, 144.0, 32),
+            mode(2560, 1440, 60.0, 32),
+            mode(2560, 1440, 50.0, 32),
+            mode(1920, 1080, 50.0, 32),
+            mode(3840, 2160, 50.0, 32), // bigger, but not the monitor's current size
+        ];
+        let i = pick_exclusive_mode(&modes, (2560, 1440), 50.1245).unwrap();
+        assert_eq!(modes[i], mode(2560, 1440, 50.0, 32));
+    }
+
+    #[test]
+    fn exclusive_picks_59_94_over_60_for_ntsc() {
+        let modes = [mode(1920, 1080, 60.0, 32), mode(1920, 1080, 59.94, 32), mode(1920, 1080, 50.0, 32)];
+        let i = pick_exclusive_mode(&modes, (1920, 1080), 59.826).unwrap();
+        assert_eq!(modes[i].refresh_mhz, 59_940);
+        // Without 59.94, 60 Hz (0.29% off) is fine.
+        let i = pick_exclusive_mode(&modes[..1], (1920, 1080), 59.826).unwrap();
+        assert_eq!(modes[i].refresh_mhz, 60_000);
+    }
+
+    #[test]
+    fn exclusive_prefers_another_resolution_at_the_right_rate_over_none() {
+        let modes = [mode(2560, 1440, 144.0, 32), mode(1920, 1080, 50.0, 32)];
+        let i = pick_exclusive_mode(&modes, (2560, 1440), 50.1245).unwrap();
+        assert_eq!(modes[i], mode(1920, 1080, 50.0, 32));
+    }
+
+    #[test]
+    fn exclusive_has_no_answer_without_a_matching_rate() {
+        let modes = [mode(2560, 1440, 144.0, 32), mode(2560, 1440, 120.0, 32), mode(2560, 1440, 60.0, 32)];
+        assert_eq!(pick_exclusive_mode(&modes, (2560, 1440), 50.1245), None, "60 Hz is 20% off PAL");
+        assert_eq!(pick_exclusive_mode(&[], (2560, 1440), 50.1245), None);
+    }
+
+    #[test]
+    fn fullscreen_verbs() {
+        let d = DisplayShared::new(DisplaySettings::default());
+        apply_verb(&d, &["fullscreen", "exclusive"]).unwrap();
+        assert_eq!((d.get().fullscreen_kind, d.get().fullscreen), (FullscreenKind::Exclusive, true));
+        apply_verb(&d, &["fullscreen", "off"]).unwrap();
+        assert!(!d.get().fullscreen);
+        apply_verb(&d, &["fullscreen", "on"]).unwrap();
+        assert_eq!((d.get().fullscreen_kind, d.get().fullscreen), (FullscreenKind::Exclusive, true));
+        assert!(apply_verb(&d, &["fullscreen", "maybe"]).is_err());
     }
 
     #[test]

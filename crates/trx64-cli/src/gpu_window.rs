@@ -9,10 +9,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use winit::window::Window;
+use winit::window::{Fullscreen, Window};
 
 use crate::audio::AudioStats;
-use crate::display::{DisplaySettings, RendererKind};
+use crate::display::{pick_exclusive_mode, DisplaySettings, FullscreenKind, ModeInfo, RendererKind};
 use crate::engine::Engine;
 use crate::pacer::{Frame, PaceMode, Pacer};
 
@@ -29,6 +29,8 @@ pub struct GpuWindow {
     presents: u64,
     skipped: u64,
     audio: Option<Arc<AudioStats>>,
+    /// What the last fullscreen change did (e.g. the exclusive mode chosen).
+    fullscreen_note: String,
 }
 
 impl GpuWindow {
@@ -65,7 +67,11 @@ impl GpuWindow {
             presents: 0,
             skipped: 0,
             audio: None,
+            fullscreen_note: String::new(),
         };
+        if g.settings.fullscreen {
+            g.fullscreen_note = apply_fullscreen(&g.window, &g.settings, model_hz(engine));
+        }
         g.publish_status();
         Ok(g)
     }
@@ -82,9 +88,13 @@ impl GpuWindow {
             let f = &self.frame;
             let ntsc = f.height < 260;
             if ntsc != self.ntsc {
-                // A model switch: PAL ↔ NTSC have different true pixel aspects.
+                // A model switch: PAL ↔ NTSC have different true pixel aspects — and, in
+                // exclusive fullscreen, want a different display mode (50 vs 59.94/60 Hz).
                 self.ntsc = ntsc;
                 self.renderer.set_look(look(&self.settings, ntsc));
+                if self.settings.fullscreen && self.settings.fullscreen_kind == FullscreenKind::Exclusive {
+                    self.fullscreen_note = apply_fullscreen(&self.window, &self.settings, model_hz(&self.engine));
+                }
             }
             self.renderer.upload_indices(&f.indices, f.width, f.height);
             self.present();
@@ -113,8 +123,9 @@ impl GpuWindow {
         }
     }
 
-    /// Apply `/display` changes made since the last frame.
-    fn follow_settings(&mut self) {
+    /// Apply `/display` changes made since the last look (called per frame, and by the
+    /// window's idle tick so changes land while the machine is paused too).
+    pub fn follow_settings(&mut self) {
         let generation = self.engine.display().generation();
         if generation == self.generation {
             return;
@@ -124,6 +135,9 @@ impl GpuWindow {
         if s.sync != self.settings.sync {
             self.renderer.set_sync(gpu_sync(s.sync));
             self.pacer.set_mode(s.sync);
+        }
+        if (s.fullscreen, s.fullscreen_kind) != (self.settings.fullscreen, self.settings.fullscreen_kind) {
+            self.fullscreen_note = apply_fullscreen(&self.window, &s, model_hz(&self.engine));
         }
         self.settings = s;
         self.renderer.set_look(look(&s, self.ntsc));
@@ -159,9 +173,23 @@ impl GpuWindow {
         } else {
             String::new()
         };
+        let fullscreen = if self.window.fullscreen().is_none() {
+            "off".to_string()
+        } else if self.fullscreen_note.is_empty() {
+            self.settings.fullscreen_kind.name().to_string()
+        } else {
+            self.fullscreen_note.clone()
+        };
+        let exclusive_vrr_note = if matches!(self.window.fullscreen(), Some(Fullscreen::Exclusive(_)))
+            && self.settings.sync != PaceMode::Vsync
+        {
+            "\n  TIP:      exclusive fullscreen is for displays without VRR; `/display sync vsync` makes the display the clock"
+        } else {
+            ""
+        };
         let v = info.viewport;
         self.engine.display().set_status(format!(
-            "  gpu:      {} ({})\n  present:  {} (offered: {}), display {display}\n  surface:  {}×{}, picture {}×{} at ({},{})\n  target:   {:.4} Hz ({:.4} ms)\n  emulated: {}\n  shown:    {}\n  frames:   {} presented, {} skipped, {} never shown\n  audio:    {audio}{vrr_note}{vsync_note}",
+            "  gpu:      {} ({})\n  present:  {} (offered: {}), display {display}, fullscreen {fullscreen}\n  surface:  {}×{}, picture {}×{} at ({},{})\n  target:   {:.4} Hz ({:.4} ms)\n  emulated: {}\n  shown:    {}\n  frames:   {} presented, {} skipped, {} never shown\n  audio:    {audio}{vrr_note}{vsync_note}{exclusive_vrr_note}",
             info.adapter,
             info.backend,
             info.present_mode,
@@ -188,6 +216,51 @@ impl Drop for GpuWindow {
         // `pacer` drops with the struct and hands the machine back to the wall-clock pump.
         self.engine.display().set_status(String::new());
     }
+}
+
+/// Make `window`'s fullscreen state match `s`. Exclusive fullscreen switches the monitor
+/// to the mode nearest the C64's rate (see [`pick_exclusive_mode`]); without one it falls
+/// back to borderless. Returns a note for `/display` (empty when there is nothing to say).
+pub fn apply_fullscreen(window: &Window, s: &DisplaySettings, target_hz: f64) -> String {
+    if !s.fullscreen {
+        window.set_fullscreen(None);
+        return String::new();
+    }
+    if s.fullscreen_kind == FullscreenKind::Borderless {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        return String::new();
+    }
+    let Some(monitor) = window.current_monitor() else {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        return "borderless (the monitor's modes are unknown)".to_string();
+    };
+    let handles: Vec<_> = monitor.video_modes().collect();
+    let infos: Vec<ModeInfo> = handles
+        .iter()
+        .map(|m| ModeInfo {
+            width: m.size().width,
+            height: m.size().height,
+            refresh_mhz: m.refresh_rate_millihertz(),
+            bit_depth: m.bit_depth(),
+        })
+        .collect();
+    let current = (monitor.size().width, monitor.size().height);
+    match pick_exclusive_mode(&infos, current, target_hz) {
+        Some(i) => {
+            let m = infos[i];
+            window.set_fullscreen(Some(Fullscreen::Exclusive(handles[i].clone())));
+            format!("exclusive {}×{} @ {:.3} Hz", m.width, m.height, m.refresh_mhz as f64 / 1000.0)
+        }
+        None => {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            format!("borderless — this monitor offers no mode within 1% of {target_hz:.3} Hz")
+        }
+    }
+}
+
+/// The running model's exact frame rate.
+pub fn model_hz(engine: &Engine) -> f64 {
+    trx64_daemon::machine_model(engine.shared_state()).timing.frame_rate
 }
 
 fn gpu_sync(mode: PaceMode) -> trx64_gpu::Sync {

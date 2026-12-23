@@ -90,6 +90,13 @@ struct Cli {
     #[arg(long, default_value = "square", value_parser = ["square", "true"])]
     aspect: String,
 
+    /// Open the emulator window fullscreen. `borderless`: over the desktop at its mode
+    /// (use with VRR). `exclusive`: switch the monitor to 50 Hz (PAL) or 59.94/60 Hz
+    /// (NTSC) — for displays without VRR, together with `--sync vsync`. Alt+Enter
+    /// toggles fullscreen of this kind; without the flag it toggles borderless.
+    #[arg(long, value_parser = ["borderless", "exclusive"])]
+    fullscreen: Option<String>,
+
     #[command(subcommand)]
     cmd: Option<Command>,
 }
@@ -551,6 +558,7 @@ fn main() {
         let scale = if cli.scale == "integer" { trx64_gpu::Scale::Integer } else { trx64_gpu::Scale::Fit };
         let filter = if cli.filter == "nearest" { trx64_gpu::Filter::Nearest } else { trx64_gpu::Filter::SharpBilinear };
         let true_aspect = cli.aspect == "true";
+        let fullscreen = cli.fullscreen.as_deref().and_then(trx64_cli::display::FullscreenKind::parse);
         engine.display().update(|s| {
             s.renderer = renderer;
             s.backend = backend;
@@ -558,6 +566,10 @@ fn main() {
             s.scale = scale;
             s.filter = filter;
             s.true_aspect = true_aspect;
+            if let Some(k) = fullscreen {
+                s.fullscreen_kind = k;
+                s.fullscreen = true;
+            }
         });
     }
 

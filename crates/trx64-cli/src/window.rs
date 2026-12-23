@@ -41,11 +41,11 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Window, WindowId};
 
 use crate::audio::AudioOutput;
 use crate::engine::Engine;
-use crate::gpu_window::GpuWindow;
+use crate::gpu_window::{apply_fullscreen, model_hz, GpuWindow};
 use crate::keymap;
 use crate::tui::UiToMain;
 
@@ -243,6 +243,10 @@ impl App {
             }
             return;
         }
+        let s = self.engine.display().get();
+        if s.fullscreen {
+            let _ = apply_fullscreen(&window, &s, model_hz(&self.engine));
+        }
         // softbuffer context + surface bound to the window.
         let context = match Context::new(window.clone()) {
             Ok(c) => c,
@@ -363,9 +367,13 @@ impl App {
         if self.alt_held {
             if let PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) = event.physical_key {
                 if pressed && !event.repeat {
-                    if let Some(w) = &self.window {
-                        let full = w.fullscreen().is_some();
-                        w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+                    // Flip the SETTING, so `/display`, `--fullscreen` and this key agree;
+                    // borderless or exclusive is the setting's kind.
+                    let s = self.engine.display().update(|s| s.fullscreen = !s.fullscreen);
+                    if let Some(g) = &mut self.gpu {
+                        g.follow_settings();
+                    } else if let Some(w) = &self.window {
+                        let _ = apply_fullscreen(w, &s, model_hz(&self.engine));
                     }
                 }
                 return;
@@ -594,8 +602,14 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
-        if self.window.is_none() || self.gpu.is_some() {
-            // No window, or the GPU path's pacer wakes us with FrameReady.
+        if let Some(g) = &mut self.gpu {
+            // The pacer wakes us with FrameReady; this slow tick only makes `/display`
+            // changes land while the machine is paused (no frames, no FrameReady).
+            g.follow_settings();
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100)));
+            return;
+        }
+        if self.window.is_none() {
             el.set_control_flow(ControlFlow::Wait);
             return;
         }
