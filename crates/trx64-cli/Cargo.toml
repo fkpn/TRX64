@@ -58,7 +58,7 @@ cpal = "0.15"
 # ── GPU window (fork, P1) ────────────────────────────────────────────────────
 # wgpu presentation (D3D12 / Vulkan / Metal) with exact-rate pacing and VRR. The
 # softbuffer path above stays as the fallback (`--renderer soft`).
-trx64-gpu = { path = "../trx64-gpu" }
+trx64-gpu = { path = "../trx64-gpu", default-features = false }
 # Lock-free SPSC ring between the audio drain thread and the output callback.
 rtrb = "0.4"
 # Fork P2a: USB/Bluetooth gamepads (XInput/WGI, evdev, IOKit), mapping file in ~/.trx64.
@@ -72,3 +72,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 log = "0.4"
+
+[features]
+# RetroArch .slangp shaders on the GPU window (fork, P3; builds glslang + SPIRV-Cross).
+default = ["shaders"]
+shaders = ["trx64-gpu/shaders"]

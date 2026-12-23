@@ -45,6 +45,8 @@ pub struct Engine {
     joy_mix: Arc<Mutex<crate::joymix::JoyMix>>,
     /// Gamepad settings and status, shared with `/pad` (fork, P2a).
     pads: Arc<crate::gamepad::PadShared>,
+    /// The wanted RetroArch shader preset and the window's report (fork, P3).
+    shaders: Arc<crate::shader_cmd::ShaderShared>,
 }
 
 /// What one frame-exact tick did (`session/tick { untilPublish: true }`).
@@ -85,12 +87,18 @@ impl Engine {
             display: Arc::new(crate::display::DisplayShared::default()),
             joy_mix: Arc::default(),
             pads: Arc::default(),
+            shaders: Arc::default(),
         }
     }
 
     /// The display settings the window follows and the status it reports (fork, P1).
     pub fn display(&self) -> &crate::display::DisplayShared {
         &self.display
+    }
+
+    /// The `/shader` state (fork, P3).
+    pub fn shaders(&self) -> &crate::shader_cmd::ShaderShared {
+        &self.shaders
     }
 
     /// Gamepad settings and status (fork, P2a).
@@ -308,6 +316,11 @@ impl Engine {
             // Fork, P1: like `window`, a property of THIS front-end's window, not of the
             // machine — the daemon has no display to configure.
             "display" => self.verb_display(&rest),
+            // Fork, P3: like `display`, a property of this front-end's window.
+            "shader" | "shaders" => match self.shaders.apply_verb(&rest) {
+                Ok(s) => CmdResult::text(s),
+                Err(e) => CmdResult::text(e),
+            },
             // Fork, P2a: gamepads are host input devices, like the keyboard joystick.
             "pad" | "pads" | "gamepad" => match self.pads.apply_verb(&rest) {
                 Ok(s) => CmdResult::text(s),
@@ -788,6 +801,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /warp on|off         8× / real-time pacing (the model's frame rate)
   /joystick off|port1|port2   route WASD+Space to the joystick (off = type)
   /pad                 gamepads: ports, button map (/pad help)
+  /shader              RetroArch .slangp shaders on the window (/shader help)
   /window              spawn the native emulator window
   /dump | /snapshot <path>   write a .c64re snapshot
   /restore | /undump | /loadsnapshot <path>   load a .c64re snapshot

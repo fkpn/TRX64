@@ -5,6 +5,7 @@
 //!   cargo run --release -p trx64-cli --example pacing_probe -- --rom-dir <roms> [--seconds 10]
 //!       [--sync vrr|vsync|timer] [--model c64-ntsc] [--backend auto|dx12|vulkan]
 //!       [--fullscreen borderless|exclusive] [--toggle-after S] [--list-modes]
+//!       [--shader preset.slangp] [--shader-param NAME=VALUE]… [--shader-save out.slangp]
 //!
 //! `--toggle-after S` flips fullscreen on/off S seconds in (as Alt+Enter does); with
 //! `--fullscreen K` it starts windowed, so the switch into K happens at run time.
@@ -182,6 +183,9 @@ fn main() {
     let fullscreen = arg(&args, "--fullscreen").and_then(|s| trx64_cli::display::FullscreenKind::parse(&s));
     let list_modes = args.iter().any(|a| a == "--list-modes");
     let toggle_after: Option<u64> = arg(&args, "--toggle-after").and_then(|s| s.parse().ok());
+    let shader = arg(&args, "--shader");
+    let shader_params: Vec<String> =
+        args.windows(2).filter(|w| w[0] == "--shader-param").map(|w| w[1].clone()).collect();
 
     let engine = trx64_cli::boot_engine_with_model(&rom_dir, model).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -197,6 +201,19 @@ fn main() {
             s.fullscreen = toggle_after.is_none();
         }
     });
+
+    if let Some(p) = &shader {
+        if let Err(e) = engine.shaders().apply_verb(&["load", p]) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        for kv in &shader_params {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            if let Err(e) = engine.shaders().apply_verb(&["param", k, v]) {
+                eprintln!("{e}");
+            }
+        }
+    }
 
     let event_loop = EventLoop::<Ev>::with_user_event().build().expect("event loop");
     let mut probe = Probe {
@@ -224,6 +241,15 @@ fn main() {
     println!("model:    {model_name} (target {:.4} Hz)", c0.frame_rate);
     println!("sync:     {}", sync.name());
     println!("{}", engine.display().status());
+    if shader.is_some() {
+        let params = engine.exec_line("/shader params").output;
+        for line in params.lines().take(12) {
+            println!("{line}");
+        }
+        if let Some(p) = arg(&args, "--shader-save") {
+            println!("{}", engine.exec_line(&format!("/shader save {p}")).output);
+        }
+    }
     println!(
         "machine:  {} cycles in {secs:.2} s = {:.0} Hz (model clock {} Hz)",
         clk1.saturating_sub(clk0),

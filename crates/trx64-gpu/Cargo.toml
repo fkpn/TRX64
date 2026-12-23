@@ -10,6 +10,13 @@ description = "GPU presentation for the TRX64 emulator window: palette-indexed f
 # do (the CLI passes its winit window).
 
 [dependencies]
-wgpu = "31"
+# 30, not 31: librashader (RetroArch shaders, P3) is built on wgpu 30 and must share the device.
+wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+# Fork P3: RetroArch .slangp presets (glslang + SPIRV-Cross + naga to WGSL).
+librashader = { version = "0.12", default-features = false, features = ["runtime-wgpu", "presets", "preprocess"], optional = true }
+
+[features]
+default = ["shaders"]
+shaders = ["dep:librashader"]

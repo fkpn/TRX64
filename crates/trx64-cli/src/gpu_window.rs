@@ -6,6 +6,7 @@
 //! [`GpuWindow::new`] fails (no adapter, no surface). Kept out of `window.rs` so the
 //! upstream file changes by a few hooks only.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,14 @@ pub struct GpuWindow {
     audio: Option<Arc<AudioStats>>,
     /// What the last fullscreen change did (e.g. the exclusive mode chosen).
     fullscreen_note: String,
+    /// `/shader` generation last applied (`u64::MAX` = apply on the next frame).
+    shader_gen: u64,
+    /// The preset last asked of the renderer.
+    shader_path: Option<PathBuf>,
+    /// The preset the renderer last reported active (parameters are applied when it changes).
+    shader_active_seen: Option<PathBuf>,
+    /// What was last reported to `/shader`.
+    shader_reported: Option<trx64_gpu::ShaderStatus>,
 }
 
 impl GpuWindow {
@@ -81,7 +90,12 @@ impl GpuWindow {
             skipped: 0,
             audio: None,
             fullscreen_note,
+            shader_gen: u64::MAX,
+            shader_path: None,
+            shader_active_seen: None,
+            shader_reported: None,
         };
+        g.follow_shader();
         g.publish_status();
         Ok(g)
     }
@@ -142,6 +156,7 @@ impl GpuWindow {
     /// Apply `/display` changes made since the last look (called per frame, and by the
     /// window's idle tick so changes land while the machine is paused too).
     pub fn follow_settings(&mut self) {
+        self.follow_shader();
         let generation = self.engine.display().generation();
         if generation == self.generation {
             return;
@@ -201,10 +216,59 @@ impl GpuWindow {
                     r.upload_indices(&self.frame.indices, self.frame.width, self.frame.height);
                 }
                 self.renderer = Some(r);
+                // A new renderer has no shader: load the wanted one again.
+                self.shader_gen = u64::MAX;
+                self.shader_path = None;
+                self.shader_active_seen = None;
             }
             Err(e) => problem = Some(format!("GPU renderer lost: {e}")),
         }
         problem
+    }
+
+    /// Bring the renderer's shader to what `/shader` asks for, and report back.
+    fn follow_shader(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        let shared = self.engine.shaders();
+        let mut load_error = None;
+        let generation = shared.generation();
+        if generation != self.shader_gen {
+            self.shader_gen = generation;
+            let w = shared.wanted();
+            if w.path != self.shader_path {
+                match &w.path {
+                    Some(p) => {
+                        if let Err(e) = r.load_shader(p, w.params.clone().into_iter().collect()) {
+                            load_error = Some(e);
+                        }
+                    }
+                    None => r.clear_shader(),
+                }
+                self.shader_path = w.path.clone();
+                self.shader_active_seen = None;
+            } else {
+                apply_shader_params(r, &w);
+            }
+            self.shader_reported = None;
+        }
+        let mut status = r.shader_status();
+        let active = status.active.as_ref().map(|a| a.0.clone());
+        if active != self.shader_active_seen {
+            self.shader_active_seen = active;
+            apply_shader_params(r, &shared.wanted());
+            self.shader_reported = None;
+        }
+        if load_error.is_some() {
+            status.error = load_error;
+        }
+        if self.shader_reported.as_ref() != Some(&status) {
+            shared.set_report(crate::shader_cmd::ShaderReport {
+                window: true,
+                status: status.clone(),
+                params: r.shader_params(),
+            });
+            self.shader_reported = Some(status);
+        }
     }
 
     fn publish_status(&mut self) {
@@ -260,8 +324,9 @@ impl GpuWindow {
             None => String::new(),
         };
         let v = info.viewport;
+        let shader = self.engine.shaders().summary();
         self.engine.display().set_status(format!(
-            "  gpu:      {} ({})\n  present:  {} (offered: {}), display {display}, fullscreen {fullscreen}\n  surface:  {}×{}, picture {}×{} at ({},{})\n  target:   {:.4} Hz ({:.4} ms)\n  emulated: {}\n  shown:    {}\n  frames:   {} presented, {} skipped, {} never shown\n  audio:    {audio}{vrr_note}{vsync_note}{exclusive_vrr_note}{gpu_note}",
+            "  gpu:      {} ({})\n  shader:   {shader}\n  present:  {} (offered: {}), display {display}, fullscreen {fullscreen}\n  surface:  {}×{}, picture {}×{} at ({},{})\n  target:   {:.4} Hz ({:.4} ms)\n  emulated: {}\n  shown:    {}\n  frames:   {} presented, {} skipped, {} never shown\n  audio:    {audio}{vrr_note}{vsync_note}{exclusive_vrr_note}{gpu_note}",
             info.adapter,
             info.backend,
             info.present_mode,
@@ -287,6 +352,7 @@ impl Drop for GpuWindow {
     fn drop(&mut self) {
         // `pacer` drops with the struct and hands the machine back to the wall-clock pump.
         self.engine.display().set_status(String::new());
+        self.engine.shaders().set_report(crate::shader_cmd::ShaderReport::default());
     }
 }
 
@@ -326,6 +392,16 @@ pub fn apply_fullscreen(window: &Window, s: &DisplaySettings, target_hz: f64) ->
         None => {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             format!("borderless — this monitor offers no mode within 1% of {target_hz:.3} Hz")
+        }
+    }
+}
+
+/// Every parameter of the active preset at the user's value, or the preset's own.
+fn apply_shader_params(r: &mut trx64_gpu::Renderer, w: &crate::shader_cmd::ShaderWanted) {
+    for p in r.shader_params() {
+        let want = w.params.get(&p.id).copied().unwrap_or(p.initial);
+        if want != p.value {
+            let _ = r.set_shader_param(&p.id, want);
         }
     }
 }

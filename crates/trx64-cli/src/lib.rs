@@ -16,6 +16,7 @@ pub mod disasm_cmd;
 pub mod display;
 pub mod gamepad;
 pub mod joymix;
+pub mod shader_cmd;
 pub mod gpu_window;
 pub mod pacer;
 pub mod sandbox_cmd;

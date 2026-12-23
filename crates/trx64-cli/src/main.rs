@@ -48,6 +48,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_gamepad: bool,
 
+    /// A RetroArch `.slangp` shader preset for the GPU window (fork, P3), e.g. from
+    /// https://github.com/libretro/slang-shaders. Live: `/shader`.
+    #[arg(long, value_name = "FILE.slangp")]
+    shader: Option<PathBuf>,
+
     /// ROM directory (KERNAL/BASIC/CHARGEN + 1541). Defaults to
     /// $C64RE_ROOT/resources/roms (matching the daemon's resolution).
     #[arg(long)]
@@ -578,6 +583,15 @@ fn main() {
                 s.fullscreen = true;
             }
         });
+    }
+
+    // Fork, P3: a shader preset from the command line (the window loads it).
+    if let Some(p) = &cli.shader {
+        let p = p.to_string_lossy();
+        if let Err(e) = engine.shaders().apply_verb(&["load", p.as_ref()]) {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
     }
 
     // Fork, P2a: gamepads (hot-plug; settings in ~/.trx64/gamepad.toml).

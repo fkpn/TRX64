@@ -18,7 +18,11 @@
 //! The swapchain keeps at most one frame queued (`desired_maximum_frame_latency = 1`).
 
 pub mod viewport;
+#[cfg(feature = "shaders")]
+mod shader;
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -128,6 +132,32 @@ pub struct Info {
     pub last_error: Option<String>,
 }
 
+/// One `#pragma parameter` of the loaded shader preset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderParam {
+    pub id: String,
+    pub description: String,
+    pub value: f32,
+    pub initial: f32,
+    pub minimum: f32,
+    pub maximum: f32,
+    pub step: f32,
+}
+
+/// The shader slot, for status lines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShaderStatus {
+    /// The active preset and its pass count.
+    pub active: Option<(PathBuf, usize)>,
+    /// A preset being compiled.
+    pub loading: Option<PathBuf>,
+    /// Why the last load (or draw) failed.
+    pub error: Option<String>,
+}
+
+/// Can this build load `.slangp` presets (the `shaders` feature)?
+pub const SHADERS: bool = cfg!(feature = "shaders");
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ScaleParams {
@@ -174,6 +204,17 @@ pub struct Renderer {
     /// Errors nothing else captured. wgpu's default handler panics; a display hiccup
     /// must not take the emulator down, so they are recorded here instead.
     last_error: Arc<Mutex<Option<String>>>,
+
+    /// Pictures uploaded (a shader's `FrameCount`).
+    frame_count: usize,
+    /// Scale params for copying a shader's output into the letterbox 1:1.
+    #[cfg(feature = "shaders")]
+    copy_buf: wgpu::Buffer,
+    #[cfg(feature = "shaders")]
+    shader: shader::ShaderSlot,
+    /// The shader chain's output, picture-sized, and its bind group for the copy.
+    #[cfg(feature = "shaders")]
+    shader_out: Option<(wgpu::Texture, wgpu::BindGroup, (u32, u32))>,
 }
 
 /// Why a frame was not presented.
@@ -232,15 +273,20 @@ impl Renderer {
         let adapter_info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("trx64-gpu"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_features: wanted_features(&adapter),
+            required_limits: wanted_limits(&adapter),
             ..Default::default()
         }))
         .map_err(|e| format!("request device: {e}"))?;
         let last_error: Arc<Mutex<Option<String>>> = Arc::default();
         {
             let sink = last_error.clone();
+            // TRX64_GPU_ERRORS=1: print every error in full (the status keeps only the last).
+            let print = std::env::var_os("TRX64_GPU_ERRORS").is_some();
             device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+                if print {
+                    eprintln!("[trx64-gpu] {e}");
+                }
                 *sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(one_line(&e));
             }));
         }
@@ -345,6 +391,13 @@ impl Renderer {
                 ..Default::default()
             })
         };
+        #[cfg(feature = "shaders")]
+        let copy_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("copy params"),
+            size: std::mem::size_of::<ScaleParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let samp_nearest = sampler(wgpu::FilterMode::Nearest, "nearest");
         let samp_linear = sampler(wgpu::FilterMode::Linear, "linear");
 
@@ -379,6 +432,13 @@ impl Renderer {
             has_frame: false,
             needs_configure: false,
             last_error,
+            frame_count: 0,
+            #[cfg(feature = "shaders")]
+            copy_buf,
+            #[cfg(feature = "shaders")]
+            shader: Default::default(),
+            #[cfg(feature = "shaders")]
+            shader_out: None,
         };
         r.set_palette(&[[0, 0, 0]; 16]);
         r.update_viewport();
@@ -502,6 +562,103 @@ impl Renderer {
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         self.has_frame = true;
+        self.frame_count = self.frame_count.wrapping_add(1);
+    }
+
+    // ── shaders (fork, P3) ──
+
+    /// Start compiling a `.slangp` preset; it replaces the current look when ready (see
+    /// [`shader_status`](Self::shader_status)). `overrides` sets parameters once loaded.
+    pub fn load_shader(&mut self, path: &Path, overrides: HashMap<String, f32>) -> Result<(), String> {
+        #[cfg(feature = "shaders")]
+        {
+            self.shader.load(path, &self.device, &self.queue, &self.adapter_info, overrides);
+            Ok(())
+        }
+        #[cfg(not(feature = "shaders"))]
+        {
+            let _ = (path, overrides);
+            Err("this build has no shader support (the trx64-gpu `shaders` feature)".into())
+        }
+    }
+
+    /// Back to the plain scaler.
+    pub fn clear_shader(&mut self) {
+        #[cfg(feature = "shaders")]
+        {
+            self.shader.clear();
+            self.shader_out = None;
+        }
+    }
+
+    pub fn shader_status(&mut self) -> ShaderStatus {
+        #[cfg(feature = "shaders")]
+        {
+            self.shader.poll();
+            self.shader.status()
+        }
+        #[cfg(not(feature = "shaders"))]
+        ShaderStatus::default()
+    }
+
+    /// The active preset's parameters and their current values.
+    pub fn shader_params(&self) -> Vec<ShaderParam> {
+        #[cfg(feature = "shaders")]
+        return self.shader.params();
+        #[cfg(not(feature = "shaders"))]
+        Vec::new()
+    }
+
+    /// Set a parameter of the active preset (clamped to its range); returns the value set.
+    pub fn set_shader_param(&mut self, id: &str, value: f32) -> Result<f32, String> {
+        #[cfg(feature = "shaders")]
+        return self.shader.set_param(id, value);
+        #[cfg(not(feature = "shaders"))]
+        {
+            let _ = (id, value);
+            Err("no shader loaded".into())
+        }
+    }
+
+    /// Run the shader chain into the picture-sized texture. Returns whether it drew (the
+    /// copy pass then shows that texture instead of scaling the canvas).
+    #[cfg(feature = "shaders")]
+    fn run_shader(&mut self, enc: &mut wgpu::CommandEncoder) -> bool {
+        self.shader.poll();
+        let v = self.viewport;
+        if !self.has_frame || !self.shader.is_active() || v.w == 0 || v.h == 0 {
+            return false;
+        }
+        if self.shader_out.as_ref().map(|o| o.2) != Some((v.w, v.h)) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shader output"),
+                size: wgpu::Extent3d { width: v.w, height: v.h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let bind = scale_bind_group(&self.device, &self.scale_layout, &tex, &self.samp_nearest, &self.samp_linear, &self.copy_buf);
+            let params = ScaleParams {
+                src_size: [v.w as f32, v.h as f32],
+                out_size: [v.w as f32, v.h as f32],
+                mode: 0,
+                _pad: [0; 3],
+            };
+            self.queue.write_buffer(&self.copy_buf, 0, bytemuck::bytes_of(&params));
+            self.shader_out = Some((tex, bind, (v.w, v.h)));
+        }
+        let Some((tex, _, size)) = &self.shader_out else { return false };
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        match self.shader.frame(&self.source_tex, &view, *size, self.config.format, enc, self.frame_count) {
+            Ok(()) => true,
+            Err(e) => {
+                self.shader.fail(format!("shader dropped: {e}"));
+                false
+            }
+        }
     }
 
     /// Draw the last uploaded canvas and present it. Returns when the present was
@@ -555,7 +712,18 @@ impl Renderer {
             pass.set_bind_group(0, &self.palette_bind, &[]);
             pass.draw(0..3, 0..1);
         }
+        #[cfg(feature = "shaders")]
+        let shaded = self.run_shader(&mut enc);
+        #[cfg(not(feature = "shaders"))]
+        let shaded = false;
         {
+            #[cfg(feature = "shaders")]
+            let bind = match (&self.shader_out, shaded) {
+                (Some((_, b, _)), true) => b,
+                _ => &self.scale_bind,
+            };
+            #[cfg(not(feature = "shaders"))]
+            let bind = { let _ = shaded; &self.scale_bind };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scale"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -570,7 +738,7 @@ impl Renderer {
                 let v = self.viewport;
                 pass.set_viewport(v.x as f32, v.y as f32, v.w as f32, v.h as f32, 0.0, 1.0);
                 pass.set_pipeline(&self.scale_pipeline);
-                pass.set_bind_group(0, &self.scale_bind, &[]);
+                pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -623,6 +791,30 @@ fn pick_present_mode(caps: &wgpu::SurfaceCapabilities, sync: Sync) -> wgpu::Pres
         .copied()
         .find(|m| caps.present_modes.contains(m))
         .unwrap_or(wgpu::PresentMode::Fifo)
+}
+
+/// Device features: none for the plain scaler; with shaders, what RetroArch presets use
+/// where the adapter has it (border clamping, float32 filtering, the pipeline cache).
+fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if cfg!(feature = "shaders") {
+        adapter.features()
+            & (wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+                | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::PIPELINE_CACHE
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    } else {
+        wgpu::Features::empty()
+    }
+}
+
+/// Device limits: the adapter's own with shaders (multi-pass presets bind many textures),
+/// otherwise the downlevel set at the adapter's resolution.
+fn wanted_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    if cfg!(feature = "shaders") {
+        adapter.limits()
+    } else {
+        wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+    }
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -689,7 +881,6 @@ fn canvas_textures(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Tex
         format: wgpu::TextureFormat::R8Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-        texture_binding_view_dimension: None,
     });
     let source = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("canvas rgba"),
@@ -698,9 +889,9 @@ fn canvas_textures(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Tex
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        // COPY_SRC: a shader chain copies its input into the frame history.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-        texture_binding_view_dimension: None,
     });
     (index, source)
 }
