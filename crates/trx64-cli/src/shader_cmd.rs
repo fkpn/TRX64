@@ -22,6 +22,9 @@ pub struct ShaderWanted {
     pub path: Option<PathBuf>,
     /// Parameter id → value, for parameters changed from the preset's own value.
     pub params: BTreeMap<String, f32>,
+    /// Bumped by every `/shader load`, so loading the same file again (after fixing it, or
+    /// after a failed compile) recompiles it instead of keeping the old result.
+    pub load_seq: u64,
 }
 
 /// What the window last reported.
@@ -112,6 +115,7 @@ impl ShaderShared {
                 self.update(|w| {
                     w.path = Some(path.clone());
                     w.params.clear();
+                    w.load_seq = w.load_seq.wrapping_add(1);
                 });
                 Ok(format!("shader: loading {}", path.display()))
             }
@@ -152,6 +156,10 @@ impl ShaderShared {
                     return Err("shader save <file.slangp>".into());
                 }
                 let dest = if dest.extension().is_none() { dest.with_extension("slangp") } else { dest };
+                // Saving over the loaded preset would replace it with a #reference to itself.
+                if std::fs::canonicalize(&dest).map(strip_verbatim).ok().as_deref() == Some(src.as_path()) {
+                    return Err(format!("shader save: {} is the loaded preset itself — save under another name", dest.display()));
+                }
                 let text = reference_preset(&src, &dest, &w.params);
                 std::fs::write(&dest, text).map_err(|e| format!("shader save: {}: {e}", dest.display()))?;
                 Ok(format!("shader: saved {} ({} parameter(s))", dest.display(), w.params.len()))

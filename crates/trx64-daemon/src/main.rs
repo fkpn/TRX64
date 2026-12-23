@@ -6789,7 +6789,8 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
         }
         // Fork, P6 — `speeder [unit] [none|profdos-r4] [<board ROM>|default]`.
         "speeder" => {
-            let mut toks = arg.split_whitespace().skip(1).peekable();
+            // `arg` is what follows the verb: its first token is the unit or the board.
+            let mut toks = arg.split_whitespace().peekable();
             let mut unit = 8u64;
             if let Some(t) = toks.peek() {
                 if let Ok(u) = t.trim_start_matches("drive").parse::<u64>() {
@@ -8152,6 +8153,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     return Response::err(id, -32602, format!("session/drive_parallel: unknown cable '{c}' (standard | off)"));
                 };
                 st.session.machine.drive_mut(pos).set_parallel_cable(kind);
+                // Also the power-on setting (switched off, the machine here is a placeholder).
+                let slot = if pos == DrivePosition::A { 0 } else { 1 };
+                st.session.parallel_held[slot] = kind;
             }
             let d = st.session.machine.drive(pos);
             let board = d.board();
@@ -8185,6 +8189,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 if let Err(e) = st.session.machine.drive_mut(pos).set_ram_expansion(mask) {
                     return Response::err(id, -32602, format!("session/drive_ram: {e}"));
                 }
+                // Also the power-on setting (switched off, the machine here is a placeholder).
+                let slot = if pos == DrivePosition::A { 0 } else { 1 };
+                st.session.ram_expansion_held[slot] = mask;
             }
             let d = st.session.machine.drive(pos);
             Response::ok(id, json!({
@@ -8228,13 +8235,14 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                         let path = std::path::Path::new(r);
                         match std::fs::read(path) {
                             Ok(bytes) => {
-                                if let Some(want) = kind.rom_size() {
-                                    if bytes.len() != want {
-                                        return Response::err(id, -32602, format!(
-                                            "session/drive_speeder: {} is {} bytes; a {} board ROM is {}",
-                                            path.display(), bytes.len(), kind.name(), want
-                                        ));
-                                    }
+                                // Checked now even with no board fitted yet: a ROM kept for a
+                                // later fit must already be one the board takes.
+                                let want = kind.rom_size().unwrap_or(trx64_core::drive_speeder::PROFDOS_ROM_SIZE);
+                                if bytes.len() != want {
+                                    return Response::err(id, -32602, format!(
+                                        "session/drive_speeder: {} is {} bytes; a board ROM is {}",
+                                        path.display(), bytes.len(), want
+                                    ));
                                 }
                                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.to_string());
                                 Some(Some((name, bytes)))
@@ -8247,6 +8255,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 if let Err(e) = d.set_speeder(kind) {
                     return Response::err(id, -32602, format!("session/drive_speeder: {e}"));
                 }
+                // Also the power-on setting: switched off, the machine here is a placeholder
+                // and `power_on` builds the drives from the held values.
+                st.session.speeder_held[slot] = kind;
                 if let Some(choice) = rom_choice {
                     st.session.speeder_roms[slot] = choice;
                 }

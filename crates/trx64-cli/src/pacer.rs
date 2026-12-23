@@ -188,6 +188,9 @@ struct Shared {
     /// Count of presents the window reported, for `Vsync` mode.
     presents: Mutex<u64>,
     presented_cv: Condvar,
+    /// The window's last answer was "could not present" (minimised, occluded, surface
+    /// lost): no vblank paced it, so `Vsync` keeps time by the timer for that frame.
+    present_failed: AtomicBool,
     /// A `FrameReady` notification is in flight (so the window's event queue holds at
     /// most one, however fast warp produces frames).
     notify_pending: AtomicBool,
@@ -220,6 +223,7 @@ impl Pacer {
             latest: Mutex::new((Frame::default(), false)),
             presents: Mutex::new(0),
             presented_cv: Condvar::new(),
+            present_failed: AtomicBool::new(false),
             notify_pending: AtomicBool::new(false),
             emu_intervals: Mutex::new(Intervals::new(250)),
             present_intervals: Mutex::new(Intervals::new(250)),
@@ -264,6 +268,16 @@ impl Pacer {
     /// The window presented a frame (drives `Vsync` mode, and the statistics).
     pub fn presented(&self, at: Instant) {
         self.shared.present_intervals.lock().unwrap().mark(at);
+        self.shared.present_failed.store(false, Ordering::SeqCst);
+        *self.shared.presents.lock().unwrap() += 1;
+        self.shared.presented_cv.notify_all();
+    }
+
+    /// The window could not present the pacer's frame (minimised, occluded, surface
+    /// lost). In `Vsync` the pacer then paces that frame by its timer instead of waiting
+    /// for a vblank that is not coming.
+    pub fn present_failed(&self) {
+        self.shared.present_failed.store(true, Ordering::SeqCst);
         *self.shared.presents.lock().unwrap() += 1;
         self.shared.presented_cv.notify_all();
     }
@@ -430,10 +444,20 @@ fn run(engine: Engine, sh: Arc<Shared>, notify: impl Fn()) {
                 if new_picture && tick.running {
                     let presents = sh.presents.lock().unwrap();
                     let seen = *presents;
-                    let _ = sh.presented_cv.wait_timeout_while(presents, Duration::from_millis(100), |p| {
+                    let timed_out = match sh.presented_cv.wait_timeout_while(presents, Duration::from_millis(100), |p| {
                         *p == seen && !sh.stop.load(Ordering::SeqCst)
-                    });
-                    deadlines = Deadlines::new(Instant::now(), period);
+                    }) {
+                        Ok((_, r)) => r.timed_out(),
+                        Err(e) => e.into_inner().1.timed_out(),
+                    };
+                    if !timed_out && !sh.present_failed.load(Ordering::SeqCst) {
+                        deadlines = Deadlines::new(Instant::now(), period);
+                    } else {
+                        // No vblank paced this frame (minimised, occluded): keep the
+                        // model's rate by the timer instead of running at the timeout's.
+                        let d = deadlines.next(Instant::now(), period);
+                        sleeper.sleep_until(d);
+                    }
                 } else {
                     // Paused or rewinding: no present will come to wake us.
                     let d = deadlines.next(Instant::now(), period);

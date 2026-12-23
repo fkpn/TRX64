@@ -173,6 +173,8 @@ struct App {
     /// The C64 modifiers the host modifier keys hold in the matrix: L_SHIFT, R_SHIFT, C=.
     /// A printable key overrides them while it is down (see `handle_key`).
     mods: [bool; 3],
+    /// Which of those the C64 matrix holds down now (a printable key lifts some of them).
+    mods_down: [bool; 3],
     /// Printable keys down now, by physical key, with the matrix ids their press sent: the
     /// release lifts exactly those, whatever the modifiers have done since.
     held_chars: std::collections::HashMap<PhysicalKey, Vec<&'static str>>,
@@ -210,6 +212,7 @@ impl App {
             shift_held: false,
             altgr_held: false,
             mods: [false; 3],
+            mods_down: [false; 3],
             held_chars: std::collections::HashMap::new(),
             last_size: (canvas.0 * 2, canvas.1 * 2),
             canvas,
@@ -485,8 +488,15 @@ impl App {
                 if let Some(i) = MOD_IDS.iter().position(|m| m == id) {
                     self.mods[i] = pressed;
                     if !self.held_chars.is_empty() {
+                        // A modifier the printable key left down (C= without AltGr) must
+                        // still lift with its host key, or it sticks in the matrix.
+                        if !pressed && self.mods_down[i] {
+                            self.engine.key_up(id);
+                            self.mods_down[i] = false;
+                        }
                         return;
                     }
+                    self.mods_down[i] = pressed;
                 }
             }
             if pressed {
@@ -534,8 +544,9 @@ impl App {
     /// it: host Ctrl + a letter is C= + that letter, a graphic character).
     fn lift_mods(&mut self) {
         for (i, id) in MOD_IDS.iter().enumerate() {
-            if self.mods[i] && (i < 2 || self.altgr_held) {
+            if self.mods_down[i] && (i < 2 || self.altgr_held) {
                 self.engine.key_up(id);
+                self.mods_down[i] = false;
             }
         }
     }
@@ -546,7 +557,28 @@ impl App {
             if self.mods[i] {
                 self.engine.key_down(id);
             }
+            self.mods_down[i] = self.mods[i];
         }
+    }
+
+    /// Let go of every C64 key the window holds (the window is going away, so the host
+    /// releases will not reach us).
+    fn release_all_keys(&mut self) {
+        for (_, ids) in self.held_chars.drain() {
+            for id in ids.iter().rev() {
+                self.engine.key_up(id);
+            }
+        }
+        for (i, id) in MOD_IDS.iter().enumerate() {
+            if self.mods_down[i] {
+                self.engine.key_up(id);
+            }
+        }
+        self.mods = [false; 3];
+        self.mods_down = [false; 3];
+        self.shift_held = false;
+        self.altgr_held = false;
+        self.alt_held = false;
     }
 }
 
@@ -617,6 +649,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Closing the window does NOT quit the app — the cockpit keeps running.
                 // Drop the window + audio; release any held keys/joystick.
                 self.joy = JoyState::default();
+                self.release_all_keys();
                 for port in [1, 2] {
                     self.engine.joy_input(crate::joymix::JoySource::Keyboard, port, crate::joymix::JoyBits::default());
                 }

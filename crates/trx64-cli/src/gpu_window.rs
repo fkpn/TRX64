@@ -40,6 +40,8 @@ pub struct GpuWindow {
     shader_gen: u64,
     /// The preset last asked of the renderer.
     shader_path: Option<PathBuf>,
+    /// The `/shader load` count that `shader_path` came from (a repeat load recompiles).
+    shader_load_seq: u64,
     /// The preset the renderer last reported active (parameters are applied when it changes).
     shader_active_seen: Option<PathBuf>,
     /// What was last reported to `/shader`.
@@ -92,6 +94,7 @@ impl GpuWindow {
             fullscreen_note,
             shader_gen: u64::MAX,
             shader_path: None,
+            shader_load_seq: 0,
             shader_active_seen: None,
             shader_reported: None,
         };
@@ -125,7 +128,7 @@ impl GpuWindow {
             if let Some(r) = self.renderer.as_mut() {
                 r.upload_indices(&f.indices, f.width, f.height);
             }
-            self.present();
+            self.present(true);
         }
         if self.last_status.elapsed() >= Duration::from_millis(500) {
             self.publish_status();
@@ -134,7 +137,7 @@ impl GpuWindow {
 
     /// Present the last picture again (resize, expose).
     pub fn redraw(&mut self) {
-        self.present();
+        self.present(false);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -143,13 +146,23 @@ impl GpuWindow {
         }
     }
 
-    fn present(&mut self) {
+    /// Present the uploaded picture. Only the pacer's own frame (`for_pacer`) answers the
+    /// pacer: a redraw (resize, expose) repeats a picture already shown, and counting it
+    /// would let `Vsync` emulate the next frame early.
+    fn present(&mut self, for_pacer: bool) {
         match self.renderer.as_mut().map(|r| r.render()) {
             Some(Ok(p)) => {
                 self.presents += 1;
-                self.pacer.presented(p.at);
+                if for_pacer {
+                    self.pacer.presented(p.at);
+                }
             }
-            _ => self.skipped += 1,
+            _ => {
+                self.skipped += 1;
+                if for_pacer {
+                    self.pacer.present_failed();
+                }
+            }
         }
     }
 
@@ -235,7 +248,7 @@ impl GpuWindow {
         if generation != self.shader_gen {
             self.shader_gen = generation;
             let w = shared.wanted();
-            if w.path != self.shader_path {
+            if w.path != self.shader_path || w.load_seq != self.shader_load_seq {
                 match &w.path {
                     Some(p) => {
                         if let Err(e) = r.load_shader(p, w.params.clone().into_iter().collect()) {
@@ -245,6 +258,7 @@ impl GpuWindow {
                     None => r.clear_shader(),
                 }
                 self.shader_path = w.path.clone();
+                self.shader_load_seq = w.load_seq;
                 self.shader_active_seen = None;
             } else {
                 apply_shader_params(r, &w);
