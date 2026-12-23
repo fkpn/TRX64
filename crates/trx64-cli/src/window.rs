@@ -166,6 +166,16 @@ struct App {
     joy: JoyState,
     /// Whether a host Shift is held — drives the symbolic char mapping (Spec 310).
     shift_held: bool,
+    /// Whether host AltGr (AltRight) is held. Windows reports AltGr as Ctrl+Alt, and host
+    /// Ctrl is the C= key, so a symbol typed with AltGr (`$ @ £ [ ]` on Nordic and German
+    /// layouts) must not take C= along.
+    altgr_held: bool,
+    /// The C64 modifiers the host modifier keys hold in the matrix: L_SHIFT, R_SHIFT, C=.
+    /// A printable key overrides them while it is down (see `handle_key`).
+    mods: [bool; 3],
+    /// Printable keys down now, by physical key, with the matrix ids their press sent: the
+    /// release lifts exactly those, whatever the modifiers have done since.
+    held_chars: std::collections::HashMap<PhysicalKey, Vec<&'static str>>,
     /// Inner size before the last resize, so the aspect snap can tell WHICH edge
     /// the user dragged and keep that one. See `aspect_snap`.
     last_size: (u32, u32),
@@ -198,6 +208,9 @@ impl App {
             next_frame: Instant::now(),
             joy: JoyState::default(),
             shift_held: false,
+            altgr_held: false,
+            mods: [false; 3],
+            held_chars: std::collections::HashMap::new(),
             last_size: (canvas.0 * 2, canvas.1 * 2),
             canvas,
         }
@@ -356,6 +369,9 @@ impl App {
             if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
                 self.shift_held = pressed;
             }
+            if code == KeyCode::AltRight {
+                self.altgr_held = pressed;
+            }
         }
 
         if !accepts(is_synthetic, pressed) {
@@ -458,27 +474,84 @@ impl App {
         // Spec 310 symbolic mapping: SPECIAL keys by physical position (layout-
         // independent), then PRINTABLE keys by the LOGICAL character (host-layout +
         // shift resolved by the OS — correct on QWERTZ etc.).
-        let ids: Option<Vec<&'static str>> = match event.physical_key {
-            PhysicalKey::Code(code) => keymap::map_special(code)
-                .or_else(|| char_for(event).and_then(|ch| keymap::map_char(ch, self.shift_held))),
-            PhysicalKey::Unidentified(_) => {
-                char_for(event).and_then(|ch| keymap::map_char(ch, self.shift_held))
-            }
+        let special = match event.physical_key {
+            PhysicalKey::Code(code) => keymap::map_special(code),
+            PhysicalKey::Unidentified(_) => None,
         };
-        if let Some(ids) = ids {
+        if let Some(ids) = special {
+            // A host modifier: remember what it holds. While a printable key is down
+            // that key owns the C64's modifiers, and they are put back when it lifts.
+            if let [id] = ids.as_slice() {
+                if let Some(i) = MOD_IDS.iter().position(|m| m == id) {
+                    self.mods[i] = pressed;
+                    if !self.held_chars.is_empty() {
+                        return;
+                    }
+                }
+            }
             if pressed {
                 for id in &ids {
                     self.engine.key_down(id);
                 }
             } else {
-                // Release in reverse so the base key lifts before its L_SHIFT.
                 for id in ids.iter().rev() {
                     self.engine.key_up(id);
                 }
             }
+            return;
+        }
+
+        // A printable key: the character decides the C64 key AND its shift state, so a
+        // host Shift (Swedish `*` is Shift+') or AltGr (`$` is AltGr+4) does not reach the
+        // C64 as SHIFT or C= on top of it.
+        let pk = event.physical_key;
+        if pressed {
+            if self.held_chars.contains_key(&pk) {
+                return; // host auto-repeat: the C64 repeats on its own
+            }
+            let Some(ids) = char_for(event).and_then(|ch| keymap::map_char(ch, self.shift_held)) else {
+                return;
+            };
+            if self.held_chars.is_empty() {
+                self.lift_mods();
+            }
+            for id in &ids {
+                self.engine.key_down(id);
+            }
+            self.held_chars.insert(pk, ids);
+        } else if let Some(ids) = self.held_chars.remove(&pk) {
+            // Release in reverse so the base key lifts before its L_SHIFT.
+            for id in ids.iter().rev() {
+                self.engine.key_up(id);
+            }
+            if self.held_chars.is_empty() {
+                self.restore_mods();
+            }
+        }
+    }
+
+    /// Lift the C64 modifiers the host modifier keys hold (C= only when AltGr is behind
+    /// it: host Ctrl + a letter is C= + that letter, a graphic character).
+    fn lift_mods(&mut self) {
+        for (i, id) in MOD_IDS.iter().enumerate() {
+            if self.mods[i] && (i < 2 || self.altgr_held) {
+                self.engine.key_up(id);
+            }
+        }
+    }
+
+    /// Put back what the host modifier keys hold now.
+    fn restore_mods(&mut self) {
+        for (i, id) in MOD_IDS.iter().enumerate() {
+            if self.mods[i] {
+                self.engine.key_down(id);
+            }
         }
     }
 }
+
+/// The C64 modifiers a host modifier key can hold: `mods` follows this order.
+const MOD_IDS: [&str; 3] = ["L_SHIFT", "R_SHIFT", "C_EQ"];
 
 /// May this key event reach the emulated machine?
 ///

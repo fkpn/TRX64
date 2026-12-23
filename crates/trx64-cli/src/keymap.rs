@@ -108,14 +108,17 @@ pub fn map_char(ch: char, shift: bool) -> Option<Vec<&'static str>> {
         ',' => Some(","),
         '.' => Some("."),
         '@' => Some("@"),
+        '£' => Some("POUND"),
+        '^' | '↑' => Some("UP_ARROW"),
         _ => None,
     };
     if let Some(k) = direct {
         return Some(vec![k]);
     }
-    // Shifted punctuation → L_SHIFT + the base C64 key per the matrix. The shifted
-    // symbols are unambiguous, but gate on `shift` to mirror C64RE exactly.
-    if shift {
+    // Shifted punctuation → L_SHIFT + the base C64 key per the matrix. Not gated on the
+    // host Shift: on many layouts these come with AltGr (Swedish `$` = AltGr+4), and the
+    // window lifts whatever host modifier was down, so the C64 sees exactly this.
+    {
         let base = match ch {
             '"' => Some("2"),
             '?' => Some("/"),
@@ -128,6 +131,9 @@ pub fn map_char(ch: char, shift: bool) -> Option<Vec<&'static str>> {
             '%' => Some("5"),
             '&' => Some("6"),
             '\'' => Some("7"),
+            '#' => Some("3"),
+            '[' => Some(":"),
+            ']' => Some(";"),
             _ => None,
         };
         if let Some(b) = base {
@@ -157,6 +163,17 @@ mod tests {
         assert_eq!(map_char('?', true), Some(vec!["L_SHIFT", "/"]));
         assert_eq!(map_char('+', false), Some(vec!["+"]));
         assert_eq!(map_char('5', false), Some(vec!["5"]));
+    }
+
+    #[test]
+    fn nordic_altgr_and_shift_symbols() {
+        // Swedish: `$` is AltGr+4 (no Shift), `*` is Shift+' — the character decides.
+        assert_eq!(map_char('$', false), Some(vec!["L_SHIFT", "4"]));
+        assert_eq!(map_char('*', true), Some(vec!["*"]));
+        assert_eq!(map_char('@', false), Some(vec!["@"]));
+        assert_eq!(map_char('#', true), Some(vec!["L_SHIFT", "3"]));
+        assert_eq!(map_char('£', false), Some(vec!["POUND"]));
+        assert_eq!(map_char('[', false), Some(vec!["L_SHIFT", ":"]));
     }
 
     #[test]
