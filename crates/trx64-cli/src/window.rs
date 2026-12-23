@@ -23,9 +23,15 @@
 //! `ControlFlow::WaitUntil`.
 //! INPUT: host keyboard → c64re matrix ids (`session/key_down`/`key_up`); arrows +
 //! space/lalt → joystick port 2 (`session/joystick_*`).
+//!
+//! GPU PATH (fork, P1 — the default, `--renderer gpu`): the window hands its surface to
+//! [`crate::gpu_window::GpuWindow`]. A pacer thread then advances the machine one whole
+//! frame at a time and posts `UserEvent::FrameReady`; the window presents each emulated
+//! frame once, at the model's exact rate (VRR), on vblank (vsync) or by timer. The
+//! softbuffer path above stays as the fallback (`--renderer soft`, or no usable GPU).
 
 use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -33,12 +39,13 @@ use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::audio::AudioOutput;
 use crate::engine::Engine;
+use crate::gpu_window::GpuWindow;
 use crate::keymap;
 use crate::tui::UiToMain;
 
@@ -49,6 +56,8 @@ enum UserEvent {
     Open,
     /// Tear the loop down (the `quit` verb / cockpit exit).
     Quit,
+    /// The GPU path's pacer finished an emulated frame (fork, P1).
+    FrameReady,
 }
 
 /// Run the main-thread loop. Owns the winit `EventLoop`; bridges the cockpit's
@@ -92,7 +101,7 @@ pub fn main_thread_loop(engine: &Engine, rx: Receiver<UiToMain>, open_at_launch:
         })
         .ok();
 
-    let mut app = App::new(engine.clone(), open_at_launch);
+    let mut app = App::new(engine.clone(), open_at_launch, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("[trx64-cli] event loop ended: {e}");
     }
@@ -144,8 +153,13 @@ fn aspect_snap(w: u32, h: u32, prev: (u32, u32), canvas: (u32, u32)) -> Option<(
 struct App {
     engine: Engine,
     open_pending: bool,
-    window: Option<Rc<Window>>,
-    surface: Option<Surface<Rc<Window>, Rc<Window>>>,
+    window: Option<Arc<Window>>,
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    /// The GPU path, when it came up (fork, P1). `None` = the softbuffer path draws.
+    gpu: Option<GpuWindow>,
+    proxy: EventLoopProxy<UserEvent>,
+    /// Whether a host Alt is held — Alt+Enter toggles borderless fullscreen.
+    alt_held: bool,
     audio: Option<AudioOutput>,
     next_frame: Instant,
     /// Joystick (port 2) edge state, so we only push on change.
@@ -170,13 +184,16 @@ struct JoyState {
 }
 
 impl App {
-    fn new(engine: Engine, open_at_launch: bool) -> Self {
+    fn new(engine: Engine, open_at_launch: bool, proxy: EventLoopProxy<UserEvent>) -> Self {
         let canvas = model_canvas(&engine);
         Self {
             engine,
             open_pending: open_at_launch,
             window: None,
             surface: None,
+            gpu: None,
+            proxy,
+            alt_held: false,
             audio: None,
             next_frame: Instant::now(),
             joy: JoyState::default(),
@@ -201,12 +218,31 @@ impl App {
             .with_inner_size(LogicalSize::new((cw * 2) as f64, (ch * 2) as f64))
             .with_min_inner_size(LogicalSize::new(cw as f64, ch as f64));
         let window = match el.create_window(attrs) {
-            Ok(w) => Rc::new(w),
+            Ok(w) => Arc::new(w),
             Err(e) => {
                 eprintln!("[trx64-cli] window: create failed: {e}");
                 return;
             }
         };
+        // Fork, P1: the GPU path first. On failure (no adapter / surface) the softbuffer
+        // path below takes the window, and `/display` says why.
+        let proxy = self.proxy.clone();
+        match GpuWindow::new(&self.engine, window.clone(), move || {
+            let _ = proxy.send_event(UserEvent::FrameReady);
+        }) {
+            Ok(g) => self.gpu = Some(g),
+            Err(e) => self.engine.display().set_status(format!("  gpu:      unavailable — {e} (softbuffer path)")),
+        }
+        if self.gpu.is_some() {
+            self.window = Some(window);
+            if self.audio.is_none() {
+                self.audio = AudioOutput::start(self.engine.shared_state().clone());
+            }
+            if let Some(g) = &mut self.gpu {
+                g.set_audio_stats(self.audio.as_ref().map(|a| a.stats()));
+            }
+            return;
+        }
         // softbuffer context + surface bound to the window.
         let context = match Context::new(window.clone()) {
             Ok(c) => c,
@@ -320,6 +356,20 @@ impl App {
 
         if !accepts(is_synthetic, pressed) {
             return;
+        }
+
+        // Alt+Enter: borderless fullscreen on the window's monitor (fork, P1). Host-only,
+        // like F9-F12: the C64 never sees it (it has no Alt key).
+        if self.alt_held {
+            if let PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) = event.physical_key {
+                if pressed && !event.repeat {
+                    if let Some(w) = &self.window {
+                        let full = w.fullscreen().is_some();
+                        w.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+                    }
+                }
+                return;
+            }
         }
 
         // HOST HOTKEYS — F9..F12 are the rewind transport (Spec 808 §4). The C64
@@ -469,6 +519,11 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Open => self.create_window(el),
             UserEvent::Quit => el.exit(),
+            UserEvent::FrameReady => {
+                if let Some(g) = &mut self.gpu {
+                    g.on_frame_ready();
+                }
+            }
         }
     }
 
@@ -479,18 +534,35 @@ impl ApplicationHandler<UserEvent> for App {
                 // Drop the window + audio; release any held keys/joystick.
                 self.engine.joystick_clear(2);
                 self.audio = None;
+                // The GPU path first: dropping it stops the pacer and hands the machine
+                // back to the wall-clock pump before the surface's window goes.
+                self.gpu = None;
                 self.surface = None;
                 self.window = None;
                 el.set_control_flow(ControlFlow::Wait);
                 // SILENT — the cockpit's own status already reflects the closed window.
             }
             WindowEvent::RedrawRequested => {
-                self.render();
+                if let Some(g) = &mut self.gpu {
+                    g.redraw();
+                } else {
+                    self.render();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.alt_held = m.state().alt_key();
             }
             // `is_synthetic` is taken, not discarded: it is the whole difference between a
             // key the user struck and one Windows replayed on a focus change. See `accepts`.
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 self.handle_key(&event, is_synthetic);
+            }
+            WindowEvent::Resized(size) if self.gpu.is_some() => {
+                // The GPU path letterboxes, so the window may take any shape.
+                if let Some(g) = &mut self.gpu {
+                    g.resize(size.width, size.height);
+                    g.redraw();
+                }
             }
             WindowEvent::Resized(size) => {
                 // Hold the picture's shape. The blit scales x and y independently
@@ -522,7 +594,8 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
-        if self.window.is_none() {
+        if self.window.is_none() || self.gpu.is_some() {
+            // No window, or the GPU path's pacer wakes us with FrameReady.
             el.set_control_flow(ControlFlow::Wait);
             return;
         }

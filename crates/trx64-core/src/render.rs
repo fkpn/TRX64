@@ -702,8 +702,23 @@ pub fn index_buffer_to_canvas_rgba(fb: &[u8], window: &crate::model::DisplayWind
 /// to pair with it is [`COLODORE`] serialized R,G,B in index order.
 /// Returns (width, height, indices).
 pub fn index_buffer_to_canvas_indices(fb: &[u8], window: &crate::model::DisplayWindow) -> (usize, usize, Vec<u8>) {
+    let mut idx = Vec::new();
+    let (w, h) = index_buffer_to_canvas_indices_into(fb, window, &mut idx);
+    (w, h, idx)
+}
+
+/// [`index_buffer_to_canvas_indices`] into a caller-owned buffer, so a frontend that
+/// takes one frame per refresh does not allocate one per refresh. `out` is resized to
+/// `width*height`; returns (width, height).
+pub fn index_buffer_to_canvas_indices_into(
+    fb: &[u8],
+    window: &crate::model::DisplayWindow,
+    out: &mut Vec<u8>,
+) -> (usize, usize) {
     let (w, h, x0, y0) = (window.width(), window.height(), window.x0(), window.first_line as usize);
-    let mut idx = vec![0u8; w * h];
+    out.clear();
+    out.resize(w * h, 0);
+    let idx = &mut out[..];
     for cy in 0..h {
         let sy = cy + y0;
         if sy >= FB_H {
@@ -717,7 +732,7 @@ pub fn index_buffer_to_canvas_indices(fb: &[u8], window: &crate::model::DisplayW
             idx[cy * w + cx] = fb[sy * FB_W + sx] & 0x0f;
         }
     }
-    (w, h, idx)
+    (w, h)
 }
 
 /// One-shot: render a frozen machine state to the model's canvas RGBA.

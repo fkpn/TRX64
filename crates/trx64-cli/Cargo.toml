@@ -54,3 +54,14 @@ crossterm = "0.28"
 winit = "0.30"
 softbuffer = "0.4"
 cpal = "0.15"
+
+# ── GPU window (fork, P1) ────────────────────────────────────────────────────
+# wgpu presentation (D3D12 / Vulkan / Metal) with exact-rate pacing and VRR. The
+# softbuffer path above stays as the fallback (`--renderer soft`).
+trx64-gpu = { path = "../trx64-gpu" }
+# Lock-free SPSC ring between the audio drain thread and the output callback.
+rtrb = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# High-resolution waitable timer + MMCSS registration for the frame pacer.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security"] }

@@ -3133,6 +3133,26 @@ impl Machine {
         render::index_buffer_to_canvas_indices(&self.vic.displayed[..], &self.model.window)
     }
 
+    /// [`render_canvas_indices`](Self::render_canvas_indices) into a caller-owned
+    /// buffer (no per-frame allocation). Returns (width, height).
+    pub fn canvas_indices_into(&self, out: &mut Vec<u8>) -> (usize, usize) {
+        render::index_buffer_to_canvas_indices_into(&self.vic.displayed[..], &self.model.window, out)
+    }
+
+    /// How many completed frames the VIC has published into its `displayed` buffer.
+    /// A frontend presents a new picture when this changes. See
+    /// [`crate::vic::VicII::publish_seq`].
+    pub fn frame_publish_seq(&self) -> u64 {
+        self.vic.publish_seq
+    }
+
+    /// Cycles to run so the next completed frame is published — the budget a frontend
+    /// passes to land on frame boundaries instead of arbitrary wall-clock slices. See
+    /// [`crate::vic::VicII::cycles_until_publish`].
+    pub fn cycles_until_publish(&self) -> u64 {
+        self.vic.cycles_until_publish()
+    }
+
     /// Compute the $D01E (sprite-sprite) / $D01F (sprite-background) collision
     /// registers for the current frozen display and merge them into the VIC,
     /// firing the collision IRQ on the 0→nonzero edge (verbatim VICE

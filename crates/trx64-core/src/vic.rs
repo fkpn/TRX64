@@ -1334,6 +1334,16 @@ pub struct VicII {
     /// Frame counter (diagnostic; advances at start_of_frame). Not a VICE field.
     pub frame: u64,
 
+    /// Count of completed frames PUBLISHED into `displayed` (one per `dbuf`/`displayed`
+    /// swap). Differs from `frame` on a wrapped window (NTSC), where the picture is
+    /// complete at the vsync line, not at start-of-frame. A frontend presents a frame
+    /// when this changes. Not a VICE field.
+    pub publish_seq: u64,
+    /// VIC cycles ticked since the last publish. The frame period is constant
+    /// (`cycles_per_line × screen_height`), so this alone gives the distance to the
+    /// next publish — see [`VicII::cycles_until_publish`]. Not a VICE field.
+    pub cycles_since_publish: u64,
+
     /// Latched IRQ output line level (vicii.irq_status & regs[0x1a] != 0). The
     /// full-machine run loop samples this into the CPU IRQ source each boundary.
     pub irq_line: bool,
@@ -1553,6 +1563,8 @@ impl VicII {
             cycle_flags: 0,
             raster_line: 0,
             start_of_frame: false,
+            publish_seq: 0,
+            cycles_since_publish: 0,
             irq_status: 0,
             raster_irq_line: 0,
             raster_irq_triggered: false,
@@ -1695,6 +1707,29 @@ impl VicII {
     }
     pub fn screen_height(&self) -> u16 {
         self.screen_height
+    }
+
+    /// A completed frame was just swapped into `displayed`.
+    #[inline]
+    fn note_publish(&mut self) {
+        self.publish_seq = self.publish_seq.wrapping_add(1);
+        self.cycles_since_publish = 0;
+    }
+
+    /// VIC cycles until the next frame is published into `displayed` (1..=one frame).
+    ///
+    /// Exact once one publish has been seen, because the frame period never changes
+    /// between publishes. Before that (cold start), or when the counter is at or past a
+    /// frame (a model switch shortened the frame, or state came from a snapshot that does
+    /// not carry the counter), it answers one whole frame: the publish lands inside that
+    /// run and resets the counter, so the next answer is exact again.
+    pub fn cycles_until_publish(&self) -> u64 {
+        let frame = self.cycles_per_line as u64 * self.screen_height as u64;
+        if self.publish_seq == 0 || self.cycles_since_publish >= frame {
+            frame
+        } else {
+            frame - self.cycles_since_publish
+        }
     }
     pub fn cycle_family(&self) -> CycleFamily {
         self.family
@@ -2012,6 +2047,7 @@ impl VicII {
         // complete at its vsync line, not here (see `vicii_cycle_end_of_line`).
         if !self.window.wraps() {
             std::mem::swap(&mut self.dbuf, &mut self.displayed);
+            self.note_publish();
         }
         // light_pen.triggered = 0 / retrigger — deferred (light pen not modeled).
     }
@@ -2026,6 +2062,7 @@ impl VicII {
         if let Some(vsync) = self.window.vsync_line() {
             if self.raster_line + 1 == vsync {
                 std::mem::swap(&mut self.dbuf, &mut self.displayed);
+                self.note_publish();
             }
         }
         if self.raster_line == self.screen_height - 1 {
@@ -2082,6 +2119,7 @@ impl VicII {
     /// observer records (`Observer::RECORDS_VIC`) instantiates the other one.
     pub fn tick_g<const REC: bool>(&mut self, mem: &VicMemView) -> bool {
         let mut ba_low = false;
+        self.cycles_since_publish = self.cycles_since_publish.wrapping_add(1);
         // BUG-061 — the Ultimate's post-reset hold counts PHI2, and this is one.
         if self.u64_reset_hold > 0 {
             self.u64_reset_hold -= 1;

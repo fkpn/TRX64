@@ -1,0 +1,15 @@
+[package]
+name = "trx64-gpu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "GPU presentation for the TRX64 emulator window: palette-indexed frame upload, scaling, and present-mode control (VRR / vsync / mailbox) over wgpu."
+
+# Knows nothing about the emulator: it takes a palette-index frame + a 16-colour palette
+# and puts it on a window surface. Any window that implements raw-window-handle 0.6 will
+# do (the CLI passes its winit window).
+
+[dependencies]
+wgpu = "31"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"

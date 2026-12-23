@@ -60,6 +60,36 @@ struct Cli {
     #[arg(long, global = true, value_parser = ["pal", "ntsc"])]
     video: Option<String>,
 
+    /// Emulator window renderer: `gpu` (wgpu: D3D12/Vulkan/Metal, exact-rate pacing,
+    /// VRR) or `soft` (the CPU blit). `gpu` falls back to `soft` when no GPU is usable.
+    #[arg(long, default_value = "gpu", value_parser = ["gpu", "soft"])]
+    renderer: String,
+
+    /// Graphics API for `--renderer gpu`: auto (D3D12 on Windows, Metal on macOS, Vulkan
+    /// elsewhere), dx12, vulkan, metal, gl.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "dx12", "vulkan", "metal", "gl"])]
+    gpu_backend: String,
+
+    /// Frame pacing for `--renderer gpu`: `vrr` presents every emulated frame the moment
+    /// it is done, so a G-Sync/FreeSync display runs at the C64's own 50.12/59.83 Hz;
+    /// `vsync` lets the display's refresh drive emulation; `timer` paces by the exact
+    /// frame period and shows the newest frame at each refresh. Changeable live with
+    /// `/display sync`.
+    #[arg(long, default_value = "vrr", value_parser = ["vrr", "vsync", "timer"])]
+    sync: String,
+
+    /// Picture scaling: `fit` (largest that fits) or `integer` (whole multiples).
+    #[arg(long, default_value = "fit", value_parser = ["fit", "integer"])]
+    scale: String,
+
+    /// Scaling filter: `sharp` (sharp-bilinear) or `nearest`.
+    #[arg(long, default_value = "sharp", value_parser = ["sharp", "nearest"])]
+    filter: String,
+
+    /// Pixel aspect: `square` (historical TRX64 output) or `true` (the C64 on a 4:3 CRT).
+    #[arg(long, default_value = "square", value_parser = ["square", "true"])]
+    aspect: String,
+
     #[command(subcommand)]
     cmd: Option<Command>,
 }
@@ -512,6 +542,25 @@ fn main() {
     // straight to READY instead of sitting frozen. (`/pause` to freeze.)
     let _ = engine.exec_line("/run");
 
+    // Fork, P1: the window's display settings from the command line (live: `/display`).
+    {
+        use trx64_cli::display::RendererKind;
+        let renderer = RendererKind::parse(&cli.renderer).unwrap_or(RendererKind::Gpu);
+        let backend = trx64_gpu::BackendPref::parse(&cli.gpu_backend).unwrap_or(trx64_gpu::BackendPref::Auto);
+        let sync = trx64_cli::pacer::PaceMode::parse(&cli.sync).unwrap_or(trx64_cli::pacer::PaceMode::Vrr);
+        let scale = if cli.scale == "integer" { trx64_gpu::Scale::Integer } else { trx64_gpu::Scale::Fit };
+        let filter = if cli.filter == "nearest" { trx64_gpu::Filter::Nearest } else { trx64_gpu::Filter::SharpBilinear };
+        let true_aspect = cli.aspect == "true";
+        engine.display().update(|s| {
+            s.renderer = renderer;
+            s.backend = backend;
+            s.sync = sync;
+            s.scale = scale;
+            s.filter = filter;
+            s.true_aspect = true_aspect;
+        });
+    }
+
     // The per-frame emulation pump: advances the machine one frame at a time while the
     // host run flag is set. Runs on its own thread, shares the Engine.
     let pump_engine = engine.clone();
@@ -530,6 +579,13 @@ fn main() {
         loop {
             if pump_engine.should_quit() {
                 break;
+            }
+            // Fork, P1: while the GPU window's pacer runs the machine frame by frame, this
+            // pump stands aside (one clock at a time), and restarts from "now" afterwards.
+            if pump_engine.frame_paced() {
+                last = std::time::Instant::now();
+                thread::sleep(tick);
+                continue;
             }
             let now = std::time::Instant::now();
             let elapsed = now.duration_since(last).as_secs_f64();

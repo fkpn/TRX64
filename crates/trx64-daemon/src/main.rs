@@ -11968,12 +11968,24 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             // true; session.running = false }`, translating the other flag into this
             // one on every tick. With one flag there is nothing to translate — power on,
             // reset and a CRT mount set the same field the tick reads.
-            let elapsed = req
+            // `untilPublish: true` (additive): run exactly to the next completed frame
+            // instead of a wall-clock slice, so a frontend that presents once per call
+            // shows every emulated frame once. The frontend owns the pacing then (warp is
+            // "call again without waiting"), so the ×8 warp multiplier does not apply.
+            let until_publish = req
                 .params
-                .get("cycles")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(st.session.machine.timing().cycles_per_frame);
-            let budget = if st.warp { elapsed.saturating_mul(8) } else { elapsed };
+                .get("untilPublish")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let elapsed = if until_publish {
+                st.session.machine.cycles_until_publish()
+            } else {
+                req.params
+                    .get("cycles")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(st.session.machine.timing().cycles_per_frame)
+            };
+            let budget = if st.warp && !until_publish { elapsed.saturating_mul(8) } else { elapsed };
 
             // 1. The transport owns the frame while it is rewound or playing back.
             if transport_tick(&mut st, budget) {
@@ -11981,6 +11993,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 return Response::ok(id, json!({
                     "c64Cycles": 0, "transport": v, "running": false,
                     "audioEpoch": st.audio_epoch,
+                    "publishSeq": st.session.machine.frame_publish_seq(),
                 }));
             }
             // 2. Otherwise the machine advances — but only if someone asked it to.
@@ -11989,6 +12002,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 return Response::ok(id, json!({
                     "c64Cycles": 0, "transport": v, "running": false,
                     "audioEpoch": st.audio_epoch,
+                    "publishSeq": st.session.machine.frame_publish_seq(),
                 }));
             }
             // The host's clock hands over the cycles of real time that passed; the machine
@@ -12020,6 +12034,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "running": st.session.running,
                 "cycles": st.session.machine.c64_core.clk,
                 "audioEpoch": st.audio_epoch,
+                "publishSeq": st.session.machine.frame_publish_seq(),
             }))
         }
 
@@ -19052,6 +19067,26 @@ pub fn pull_frame_buffer(state: &SharedState) -> FrameBufferData {
         palette,
         indices,
     }
+}
+
+/// What [`pull_frame_into`] copied: the frame's publish sequence and its size. The
+/// palette is the fixed [`trx64_core::render::COLODORE`] table, as in [`FrameBufferData`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameMeta {
+    /// [`trx64_core::Machine::frame_publish_seq`] of the copied frame. A frontend
+    /// presents when it CHANGES (a rewind restores an older machine, so it can go back).
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// [`pull_frame_buffer`] into a caller-owned index buffer: no allocation, no palette
+/// copy. For a frontend that takes one frame per emulated frame.
+pub fn pull_frame_into(state: &SharedState, out: &mut Vec<u8>) -> FrameMeta {
+    let st = state.lock().unwrap();
+    let m = &st.session.machine;
+    let (w, h) = m.canvas_indices_into(out);
+    FrameMeta { seq: m.frame_publish_seq(), width: w as u32, height: h as u32 }
 }
 
 /// The runtime's fixed reSID sample rate (Hz). Matches `streaming.rs` / `WavFormat`

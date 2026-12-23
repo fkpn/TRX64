@@ -32,6 +32,8 @@ pub use daemon::{
 pub use daemon::{
     pull_audio_drain, pull_frame_buffer, AudioDrainData, FrameBufferData, AUDIO_SAMPLE_RATE,
 };
+// Frame-exact presentation (fork, additive): copy into a reused buffer + the publish seq.
+pub use daemon::{pull_frame_into, FrameMeta};
 
 // The event-broadcast hub (subscribe a forwarder channel → typed events) and the run loop
 // (Spec 910 D6: the one thing that advances a daemon's machine; an embedded host has none).

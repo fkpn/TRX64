@@ -35,6 +35,23 @@ pub struct Engine {
     /// Virtual-joystick mode: 0 = off (WASD/Space are keyboard), 1 = port 1, 2 = port 2.
     /// When on, the window routes WASD+Space to the joystick (C64RE Spec 310).
     joystick_mode: Arc<AtomicU8>,
+    /// Set while the GPU window's pacer advances the machine one whole frame at a time
+    /// (fork, P1). The wall-clock pump in `main.rs` then stands aside, so the machine is
+    /// never advanced by two clocks at once.
+    frame_paced: Arc<AtomicBool>,
+    /// Display settings + the window's status report, shared with `/display` (fork, P1).
+    display: Arc<crate::display::DisplayShared>,
+}
+
+/// What one frame-exact tick did (`session/tick { untilPublish: true }`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTick {
+    /// C64 cycles the machine advanced (0 while paused or while the transport owns it).
+    pub cycles: u64,
+    /// The VIC's frame publish sequence after the tick. A changed value = a new picture.
+    pub publish_seq: u64,
+    /// The machine is running (not paused, not stopped at a breakpoint).
+    pub running: bool,
 }
 
 /// The outcome of a single command-line submission.
@@ -60,6 +77,43 @@ impl Engine {
             quit: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
             joystick_mode: Arc::new(AtomicU8::new(0)),
+            frame_paced: Arc::new(AtomicBool::new(false)),
+            display: Arc::new(crate::display::DisplayShared::default()),
+        }
+    }
+
+    /// The display settings the window follows and the status it reports (fork, P1).
+    pub fn display(&self) -> &crate::display::DisplayShared {
+        &self.display
+    }
+
+    /// Whether the GPU window's pacer currently owns advancing the machine.
+    pub fn frame_paced(&self) -> bool {
+        self.frame_paced.load(Ordering::SeqCst)
+    }
+    pub fn set_frame_paced(&self, on: bool) {
+        self.frame_paced.store(on, Ordering::SeqCst);
+    }
+
+    /// Advance the machine exactly to its next completed frame (fork, P1) — the
+    /// frame-exact sibling of [`pump_frame`](Self::pump_frame). Same single decision
+    /// point in the daemon (`session/tick`): transport, breakpoints, recorder and the
+    /// run intent all behave as for a wall-clock tick; only the budget differs.
+    pub fn pump_to_publish(&self) -> FrameTick {
+        match self.rpc("session/tick", json!({ "untilPublish": true })) {
+            Ok(v) => {
+                if let Some(e) = v.get("audioEpoch").and_then(|e| e.as_u64()) {
+                    if e != self.epoch.load(Ordering::SeqCst) {
+                        self.epoch.store(e, Ordering::SeqCst);
+                    }
+                }
+                FrameTick {
+                    cycles: v.get("c64Cycles").and_then(|c| c.as_u64()).unwrap_or(0),
+                    publish_seq: v.get("publishSeq").and_then(|c| c.as_u64()).unwrap_or(0),
+                    running: v.get("running").and_then(|c| c.as_bool()).unwrap_or(false),
+                }
+            }
+            Err(_) => FrameTick::default(),
         }
     }
 
@@ -227,6 +281,9 @@ impl Engine {
             // it would silently retune the ring when someone asked for a window.
             "window" => CmdResult { output: "opening emulator window…".into(), open_window: true, quit: false },
             "settings" => self.verb_settings(),
+            // Fork, P1: like `window`, a property of THIS front-end's window, not of the
+            // machine — the daemon has no display to configure.
+            "display" => self.verb_display(&rest),
             "help" => CmdResult::text(help_text()),
             "quit" | "exit" => {
                 self.quit.store(true, Ordering::SeqCst);
@@ -387,6 +444,30 @@ impl Engine {
     /// the virtual-joystick mode, and the mounted disk + cartridge. Composed from
     /// the host run/warp flags plus read-only `session/state` / `session/list` /
     /// `session/cart_status` rpcs (no machine mutation).
+    fn verb_display(&self, args: &[&str]) -> CmdResult {
+        if args.first().is_some_and(|a| a.eq_ignore_ascii_case("help")) {
+            return CmdResult::text(crate::display::HELP);
+        }
+        match crate::display::apply_verb(&self.display, args) {
+            Ok(Some(msg)) => CmdResult::text(format!("display: {msg}")),
+            Ok(None) => {
+                let s = self.display.get();
+                let status = self.display.status();
+                let status = if status.is_empty() { "  (window not open)".to_string() } else { status };
+                CmdResult::text(format!(
+                    "display\n  renderer: {} (backend pref {:?})\n  sync:     {}\n  scale:    {:?}, filter {:?}, aspect {}\n{status}",
+                    s.renderer.name(),
+                    s.backend,
+                    s.sync.name(),
+                    s.scale,
+                    s.filter,
+                    if s.true_aspect { "true (4:3)" } else { "square" },
+                ))
+            }
+            Err(e) => CmdResult::text(e),
+        }
+    }
+
     fn verb_settings(&self) -> CmdResult {
         let running = if self.is_running() { "running" } else { "paused" };
         let pacing = if self.is_warp() { "warp (8×)" } else { "real time (1×)" };
@@ -683,6 +764,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /ringdump <path>     write a .c64rering reverse-debug buffer
   /ringload <path>     load a .c64rering reverse-debug buffer
   /settings            read-only status (pacing/warp/joystick/disk/cart)
+  /display [help]      emulator window: renderer, sync (vrr/vsync/timer), scaling
   /help                this help
   /quit                exit
 

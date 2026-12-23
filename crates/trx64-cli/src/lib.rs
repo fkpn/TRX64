@@ -8,10 +8,14 @@
 use std::path::Path;
 
 pub mod audio;
+pub mod audio_drc;
 pub mod boot_cmd;
 pub mod convert_cmd;
 pub mod diff_cmd;
 pub mod disasm_cmd;
+pub mod display;
+pub mod gpu_window;
+pub mod pacer;
 pub mod sandbox_cmd;
 pub mod engine;
 pub mod ftcolor;

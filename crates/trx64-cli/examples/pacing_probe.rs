@@ -1,0 +1,153 @@
+//! Pacing probe (fork, P1): open the GPU emulator window for a few seconds, then print
+//! what `/display` measured — adapter, present mode, emulated and presented frame
+//! intervals, audio buffer — and exit. No cockpit, no terminal UI.
+//!
+//!   cargo run --release -p trx64-cli --example pacing_probe -- --rom-dir <roms> [--seconds 10]
+//!       [--sync vrr|vsync|timer] [--model c64-ntsc] [--backend auto|dx12|vulkan]
+//!
+//! On a G-Sync/FreeSync display in `vrr` mode, "shown" should read ~19.950 ms (50.125 Hz)
+//! for PAL and ~16.715 ms (59.826 Hz) for NTSC, with a spread well under a millisecond.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+use trx64_cli::display::RendererKind;
+use trx64_cli::gpu_window::GpuWindow;
+use trx64_cli::pacer::PaceMode;
+use trx64_cli::Engine;
+
+#[derive(Debug, Clone, Copy)]
+enum Ev {
+    FrameReady,
+}
+
+struct Probe {
+    engine: Engine,
+    proxy: EventLoopProxy<Ev>,
+    window: Option<Arc<Window>>,
+    gpu: Option<GpuWindow>,
+    audio: Option<trx64_cli::audio::AudioOutput>,
+    until: Instant,
+    seconds: u64,
+}
+
+impl ApplicationHandler<Ev> for Probe {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes().with_title("TRX64 pacing probe").with_inner_size(LogicalSize::new(768.0, 544.0));
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        let proxy = self.proxy.clone();
+        match GpuWindow::new(&self.engine, window.clone(), move || {
+            let _ = proxy.send_event(Ev::FrameReady);
+        }) {
+            Ok(mut g) => {
+                self.audio = trx64_cli::audio::AudioOutput::start(self.engine.shared_state().clone());
+                g.set_audio_stats(self.audio.as_ref().map(|a| a.stats()));
+                self.gpu = Some(g);
+            }
+            Err(e) => {
+                eprintln!("GPU path unavailable: {e}");
+                el.exit();
+            }
+        }
+        self.window = Some(window);
+        self.until = Instant::now() + Duration::from_secs(self.seconds);
+        el.set_control_flow(ControlFlow::WaitUntil(self.until));
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, _ev: Ev) {
+        if let Some(g) = &mut self.gpu {
+            g.on_frame_ready();
+        }
+        if Instant::now() >= self.until {
+            el.exit();
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(s) => {
+                if let Some(g) = &mut self.gpu {
+                    g.resize(s.width, s.height);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(g) = &mut self.gpu {
+                    g.redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if Instant::now() >= self.until {
+            el.exit();
+        }
+    }
+}
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let rom_dir = arg(&args, "--rom-dir").map(PathBuf::from).unwrap_or_else(trx64_cli::default_rom_dir);
+    let seconds: u64 = arg(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10);
+    let sync = arg(&args, "--sync").and_then(|s| PaceMode::parse(&s)).unwrap_or(PaceMode::Vrr);
+    let backend = arg(&args, "--backend").and_then(|s| trx64_gpu::BackendPref::parse(&s)).unwrap_or(trx64_gpu::BackendPref::Auto);
+    let model_name = arg(&args, "--model").unwrap_or_else(|| "c64-pal".into());
+    let model = trx64_core::model::resolve(&model_name).unwrap_or_else(|e| panic!("{e}"));
+
+    let engine = trx64_cli::boot_engine_with_model(&rom_dir, model).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let _ = engine.exec_line("/run");
+    engine.display().update(|s| {
+        s.renderer = RendererKind::Gpu;
+        s.sync = sync;
+        s.backend = backend;
+    });
+
+    let event_loop = EventLoop::<Ev>::with_user_event().build().expect("event loop");
+    let mut probe = Probe {
+        engine: engine.clone(),
+        proxy: event_loop.create_proxy(),
+        window: None,
+        gpu: None,
+        audio: None,
+        until: Instant::now() + Duration::from_secs(seconds),
+        seconds,
+    };
+    let t0 = Instant::now();
+    let c0 = trx64_daemon::machine_model(engine.shared_state()).timing;
+    let clk0 = engine.snapshot().c64_cycles;
+    event_loop.run_app(&mut probe).expect("run");
+    let secs = t0.elapsed().as_secs_f64();
+    let clk1 = engine.snapshot().c64_cycles;
+
+    println!("model:    {model_name} (target {:.4} Hz)", c0.frame_rate);
+    println!("sync:     {}", sync.name());
+    println!("{}", engine.display().status());
+    println!(
+        "machine:  {} cycles in {secs:.2} s = {:.0} Hz (model clock {} Hz)",
+        clk1.saturating_sub(clk0),
+        clk1.saturating_sub(clk0) as f64 / secs,
+        c0.cpu_hz
+    );
+    // Tear down in order: GPU path (stops the pacer) before the window.
+    probe.gpu = None;
+    probe.audio = None;
+}
