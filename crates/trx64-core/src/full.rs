@@ -227,6 +227,8 @@ pub struct FullBus<'a> {
     /// Spec 871 — drive position B, on the same bus. Off by default: not clocked,
     /// not folded.
     pub drive_b: &'a mut crate::drive::Drive1541,
+    /// Fork, P6 — the fast-loader cartridge in the expansion port (fastloader.rs).
+    pub fastloader: &'a mut Option<crate::fastloader::FastloaderCart>,
     /// Spec 873/874 — the IEC devices on the bus (folders, a host's own), advanced at
     /// every sync point after the drives. Empty on a stock machine: one length test per
     /// sync point.
@@ -462,7 +464,8 @@ impl<'a> FullBus<'a> {
     fn iec_catch_up_to(&mut self, target: u64) {
         // The parallel cable (parallel.rs): the drives' `$1801` reads see the C64's
         // port-B output as it stands (`parallel_cable_cpu_value`).
-        crate::drive::pair_feed_parallel(self.drive, self.drive_b, self.cia2.old_pb);
+        let cable_out = crate::fastloader::c64_cable_out(self.fastloader, self.cia2.old_pb);
+        crate::drive::pair_feed_parallel(self.drive, self.drive_b, cable_out);
         // Feed the drive the current bus state so a `$1800` PB read during its
         // catch-up run sees the live C64-driven CLK/DATA/ATN lines. Also feed the
         // C64-side intent (cpu_bus) — constant across this catch-up — so a `$1800`
@@ -485,9 +488,47 @@ impl<'a> FullBus<'a> {
     #[inline]
     fn take_parallel_flags(&mut self) {
         if crate::drive::pair_take_parallel_flags(self.drive, self.drive_b) != 0 {
-            self.cia2.clk = self.clk;
-            self.cia2.set_flag();
+            match self.fastloader.as_mut() {
+                // Fork, P6 — the cable runs to the expansion port: the cartridge VIA's CB1.
+                Some(f) => {
+                    let drives = crate::drive::pair_parallel_value(self.drive, self.drive_b, 0xff).unwrap_or(0xff);
+                    f.drive_strobe(self.clk, drives);
+                }
+                None => {
+                    self.cia2.clk = self.clk;
+                    self.cia2.set_flag();
+                }
+            }
         }
+    }
+
+    /// Fork, P6 — a CPU access to the fast-loader cartridge's VIA (IO2): the drives are
+    /// caught up first when a cable is in, so their port A and strobes are current; after
+    /// a write the drives see the new port-B output, and a CB2 fall strobes their CB1.
+    fn fastloader_access(&mut self, addr: u16, write: Option<u8>) -> u8 {
+        let cabled = crate::drive::pair_parallel_value(self.drive, self.drive_b, 0xff).is_some();
+        if cabled {
+            self.iec_catch_up_to(self.clk);
+        }
+        let drives = crate::drive::pair_parallel_value(self.drive, self.drive_b, 0xff).unwrap_or(0xff);
+        let clk = self.clk;
+        let Some(f) = self.fastloader.as_mut() else { return 0xff };
+        let v = match write {
+            Some(val) => {
+                f.write(addr, val, clk, drives);
+                val
+            }
+            None => f.read(addr, clk, drives),
+        };
+        let out = f.cable_out();
+        let strobe = f.take_strobe();
+        if cabled {
+            crate::drive::pair_feed_parallel(self.drive, self.drive_b, out);
+            if strobe {
+                crate::drive::pair_parallel_pulse(self.drive, self.drive_b);
+            }
+        }
+        v
     }
 
     /// `parallel_cable_cpu_execute`: before a CIA2 port-B or ICR access with a cable
@@ -585,7 +626,12 @@ impl<'a> FullBus<'a> {
                     p.iec_pins = pins;
                 }
                 // c64cia2.c `read_ciapb` / `read_ciaicr` → `parallel_cable_cpu_execute`.
-                let cable = if reg == CIA_PRB || reg == CIA_ICR { self.parallel_execute() } else { None };
+                // With a fast-loader cartridge the cable runs to the expansion port instead.
+                let cable = if (reg == CIA_PRB || reg == CIA_ICR) && self.fastloader.is_none() {
+                    self.parallel_execute()
+                } else {
+                    None
+                };
                 p.parallel = cable;
                 self.cia2.clk = self.clk;
                 let v = self.cia2.read(&mut p, addr);
@@ -621,6 +667,10 @@ impl<'a> FullBus<'a> {
             // line, and $D800-$DBFF colour RAM genuinely needs it) — it is simply
             // no longer what this range READS.
             _ => {
+                // Fork, P6 — a fast-loader cartridge's VIA answers IO2 (fastloader.rs).
+                if addr >= 0xdf00 && self.fastloader.is_some() {
+                    return self.fastloader_access(addr, None);
+                }
                 if (0xde00..=0xdfff).contains(&addr) {
                     // Spec 855 §7 — a host may map a SID in here, where it shares
                     // the range with the expansion chain: a cartridge, the UCI,
@@ -747,7 +797,11 @@ impl<'a> FullBus<'a> {
                 // c64cia2.c `store_ciapb` / `pulse_ciapc` → `parallel_cable_cpu_write` /
                 // `_pulse`, each of which catches the drives up first.
                 let reg = (addr & 0xf) as usize;
-                let cable = if reg == CIA_PRB || reg == CIA_DDRB { self.parallel_execute() } else { None };
+                let cable = if (reg == CIA_PRB || reg == CIA_DDRB) && self.fastloader.is_none() {
+                    self.parallel_execute()
+                } else {
+                    None
+                };
                 self.cia2.clk = self.clk;
                 self.cia2.store(&mut p, addr, value);
                 if cable.is_some() {
@@ -817,6 +871,9 @@ impl<'a> FullBus<'a> {
             // reconfig. A non-consumed write (or no cart) falls to the io shadow
             // (already stored at the top of io_write) — byte-identical to no-cart.
             _ => {
+                if addr >= 0xdf00 && self.fastloader.is_some() {
+                    self.fastloader_access(addr, Some(value));
+                }
                 if (0xde00..=0xdfff).contains(&addr) {
                     if self.cart_write(addr, value) {
                         self.pla_config_changed();
@@ -1442,6 +1499,7 @@ mod joystick_gate_tests {
             read_side_effects: Vec::new(),
             drive,
             drive_b,
+            fastloader: Box::leak(Box::new(None)),
             iec_devices: Box::leak(Box::default()),
             iec,
             keyboard: kb,

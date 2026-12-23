@@ -63,6 +63,7 @@ pub mod model;
 pub mod pot;
 pub mod parallel;
 pub mod drive_speeder;
+pub mod fastloader;
 pub mod native_snapshot;
 pub mod recorder;
 pub mod rewind;
@@ -615,6 +616,10 @@ pub struct Machine {
     /// Switch it on through [`Machine::set_drive_power`], which refuses a unit
     /// number the other position already answers to.
     pub drive_b: Drive1541,
+    /// Fork, P6 — a fast-loader cartridge in the expansion port (fastloader.rs): the C64
+    /// side of a drive speeder's cable. `None` without one. Plug in through
+    /// [`Machine::attach_fastloader`].
+    pub fastloader: Option<crate::fastloader::FastloaderCart>,
     /// Spec 873/874 — the IEC devices on the bus, in slot order, none by default: the
     /// folder devices (Spec 873) and a host's own ([`crate::iec_device::IecDevice`]).
     /// Each is advanced at every sync point the drives have. Attach through
@@ -818,6 +823,7 @@ impl Clone for Machine {
             rom_1581_searched: self.rom_1581_searched.clone(),
             drive8: self.drive8.clone(),
             drive_b: self.drive_b.clone(),
+            fastloader: self.fastloader.clone(),
             iec_devices: self.iec_devices.clone(),
             basic_rom: self.basic_rom.clone(),
             kernal_rom: self.kernal_rom.clone(),
@@ -1010,6 +1016,7 @@ impl Machine {
             rom_1581_searched: Vec::new(),
             drive8,
             drive_b,
+            fastloader: None,
             basic_rom: Box::new([0u8; 0x2000]),
             kernal_rom: Box::new([0u8; 0x2000]),
             char_rom: Box::new([0u8; 0x1000]),
@@ -1231,6 +1238,44 @@ impl Machine {
         self.ram[0xE000..=0xFFFF].copy_from_slice(data);
         self.kernal_rom.copy_from_slice(data);
         Ok(())
+    }
+
+    /// Fork, P6 — plug a fast-loader cartridge into the expansion port (fastloader.rs).
+    /// `rom` is its 8 KiB KERNAL (a 2-byte PRG load address in front is dropped); it
+    /// stands in for the machine's KERNAL until [`Self::detach_fastloader`]. A cartridge
+    /// already in is replaced. Takes effect at the next reset, as plugging a cartridge
+    /// does; the caller resets.
+    pub fn attach_fastloader(
+        &mut self,
+        kind: crate::fastloader::FastloaderKind,
+        rom: &[u8],
+        rom_name: &str,
+    ) -> Result<(), String> {
+        let rom = match rom.len() {
+            0x2000 => rom,
+            0x2002 => &rom[2..],
+            n => return Err(format!("a fast-loader cartridge ROM is 8192 bytes (or 8194 with a load address), not {n}")),
+        };
+        if self.cartridge.is_some() {
+            return Err("the expansion port holds a cartridge: detach it first".into());
+        }
+        let saved = match self.fastloader.take() {
+            Some(old) => old.saved_kernal,
+            None => self.kernal_rom.clone(),
+        };
+        self.set_kernal_bytes(rom).map_err(|e| e.to_string())?;
+        let now = self.c64_core.clk;
+        self.fastloader = Some(crate::fastloader::FastloaderCart::new(kind, saved, rom_name.to_string(), now));
+        Ok(())
+    }
+
+    /// Fork, P6 — pull the fast-loader cartridge out: the KERNAL it stood in for comes
+    /// back. The caller resets. Nothing happens without one.
+    pub fn detach_fastloader(&mut self) {
+        if let Some(f) = self.fastloader.take() {
+            let k = f.saved_kernal;
+            let _ = self.set_kernal_bytes(&k[..]);
+        }
     }
 
     /// Load 8 KiB BASIC ROM into $A000-$BFFF (flat RAM) AND `basic_rom`.
@@ -1495,6 +1540,11 @@ impl Machine {
             } else {
                 cart.reset();
             }
+        }
+        // Fork, P6 — the fast-loader cartridge's VIA takes the port's RESET too.
+        let now = self.c64_core.clk;
+        if let Some(f) = self.fastloader.as_mut() {
+            f.reset(now);
         }
         // The port's /RESET line reaches whatever is out there — each device decides what
         // that means for it (`ExpansionDevice::reset`, default nothing). An REU takes it;
@@ -1870,6 +1920,7 @@ impl Machine {
             read_side_effects: Vec::new(),
             drive: &mut self.drive8,
             drive_b: &mut self.drive_b,
+            fastloader: &mut self.fastloader,
             iec_devices: &mut self.iec_devices,
             iec: &mut self.iec,
             keyboard: &self.keyboard,
@@ -2195,6 +2246,7 @@ impl Machine {
                 read_side_effects: Vec::new(),
                 drive: &mut self.drive8,
                 drive_b: &mut self.drive_b,
+                fastloader: &mut self.fastloader,
                 iec_devices: &mut self.iec_devices,
                 iec: &mut self.iec,
                 keyboard: &self.keyboard,
@@ -3222,7 +3274,8 @@ impl Machine {
     /// the bus — the sync point at the end of every instruction (Spec 871 D2).
     #[inline]
     pub(crate) fn catch_up_drives(&mut self, clk: u64) {
-        crate::drive::pair_feed_parallel(&mut self.drive8, &mut self.drive_b, self.cia2.old_pb);
+        let cable_out = crate::fastloader::c64_cable_out(&self.fastloader, self.cia2.old_pb);
+        crate::drive::pair_feed_parallel(&mut self.drive8, &mut self.drive_b, cable_out);
         self.drive_c64_ref = crate::drive::pair_catch_up(
             &mut self.drive8,
             &mut self.drive_b,
@@ -3234,8 +3287,17 @@ impl Machine {
         crate::drive::pair_fold_into_iec(&self.drive8, &self.drive_b, &mut self.iec, self.cia2_pa_out);
         // The parallel cable's FLAG2 edges from this catch-up (parallel.rs).
         if crate::drive::pair_take_parallel_flags(&mut self.drive8, &mut self.drive_b) != 0 {
-            self.cia2.clk = clk;
-            self.cia2.set_flag();
+            match self.fastloader.as_mut() {
+                // Fork, P6 — the cable runs to the expansion port: the cartridge VIA's CB1.
+                Some(f) => {
+                    let drives = crate::drive::pair_parallel_value(&self.drive8, &self.drive_b, 0xff).unwrap_or(0xff);
+                    f.drive_strobe(clk, drives);
+                }
+                None => {
+                    self.cia2.clk = clk;
+                    self.cia2.set_flag();
+                }
+            }
         }
         // Spec 873 §4 / 874 §5 — then the IEC devices; none attached = this one test.
         if !self.iec_devices.is_empty() {
@@ -4262,6 +4324,7 @@ impl Machine {
                     read_side_effects: Vec::new(),
                     drive: &mut self.drive8,
                     drive_b: &mut self.drive_b,
+                    fastloader: &mut self.fastloader,
                     iec_devices: &mut self.iec_devices,
                     iec: &mut self.iec,
                     keyboard: &self.keyboard,

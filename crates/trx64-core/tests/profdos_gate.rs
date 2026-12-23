@@ -7,6 +7,7 @@
 //!
 //!   TRX64_ROM_DIR=<stock ROMs, a stock 1541 DOS> TRX64_PROFDOS_KERNAL=<8 KiB KERNAL>
 //!   TRX64_PROFDOS_ROM=<16 KiB board ROM>
+//!   TRX64_PROFDOS_EXP_KERNAL=<8 KiB expansion-port KERNAL>  (the cartridge version)
 //!   cargo test --release -p trx64-core --test profdos_gate -- --nocapture
 //!
 //! Without them the tests print `[skip]` and pass.
@@ -160,9 +161,19 @@ fn loader() -> Vec<u8> {
 /// $4000, load, and return the machine, the C64 cycles the load took (`None` = not
 /// finished in `limit`) and whether the drive ran at 2 MHz at any sample.
 fn load(dir: &Path, roms: &(Vec<u8>, Vec<u8>), board: bool, limit: u64) -> (Machine, Option<u64>, bool) {
+    load_via(dir, roms, board, false, limit)
+}
+
+/// [`load`], with `roms.0` either the user-port KERNAL or (`cartridge`) the expansion-port
+/// cartridge's ROM.
+fn load_via(dir: &Path, roms: &(Vec<u8>, Vec<u8>), board: bool, cartridge: bool, limit: u64) -> (Machine, Option<u64>, bool) {
     let mut m = Machine::new();
     m.boot_from_dir(dir).expect("boot ROMs");
-    m.set_kernal_bytes(&roms.0).expect("an 8 KiB KERNAL");
+    if cartridge {
+        m.attach_fastloader(trx64_core::fastloader::FastloaderKind::ProfDos, &roms.0, "cart").expect("the cartridge");
+    } else {
+        m.set_kernal_bytes(&roms.0).expect("an 8 KiB KERNAL");
+    }
     m.cold_reset();
     m.drive8.set_parallel_cable(ParallelCableKind::Standard);
     m.drive8.set_ram_expansion(0x02).expect("RAM at $4000");
@@ -225,4 +236,39 @@ fn profdos_kernal_without_the_board_does_not_load() {
     let (m, took, _) = load(&dir, &roms, false, 20_000_000);
     let ok = took.is_some() && payload().iter().enumerate().all(|(i, b)| m.read_full(LOAD_ADDR + i as u16) == *b);
     eprintln!("without the board: finished={} bytes right={ok}", took.is_some());
+}
+
+fn profdos_cartridge() -> Option<(Vec<u8>, Vec<u8>)> {
+    let k = std::env::var_os("TRX64_PROFDOS_EXP_KERNAL")?;
+    let r = std::env::var_os("TRX64_PROFDOS_ROM")?;
+    Some((std::fs::read(k).ok()?, std::fs::read(r).ok()?))
+}
+
+#[test]
+fn profdos_cartridge_loads_over_the_expansion_port() {
+    let Some(dir) = rom_dir() else { return };
+    let Some(roms) = profdos_cartridge() else {
+        eprintln!("[skip] profdos_gate: set TRX64_PROFDOS_EXP_KERNAL and TRX64_PROFDOS_ROM");
+        return;
+    };
+    let (m, took, was_fast) = load_via(&dir, &roms, true, true, 60_000_000);
+    let took = took.expect("the cartridge load finishes");
+    assert_loaded(&m);
+    let secs = took as f64 / 985_248.0;
+    let rate = (BLOCKS * 254) as f64 / secs;
+    eprintln!("{BLOCKS} blocks with the Professional DOS cartridge: {secs:.2} s, {rate:.0} B/s, 2 MHz seen: {was_fast}");
+    assert!(rate > 1_800.0, "a fast load (got {rate:.0} B/s)");
+}
+
+#[test]
+fn the_cartridge_rom_without_the_cartridge_via_does_not_load() {
+    let Some(dir) = rom_dir() else { return };
+    let Some(roms) = profdos_cartridge() else {
+        eprintln!("[skip] profdos_gate: set TRX64_PROFDOS_EXP_KERNAL and TRX64_PROFDOS_ROM");
+        return;
+    };
+    // The cartridge's KERNAL as a plain KERNAL replacement: no VIA at $DF00 to talk to.
+    let (m, took, _) = load_via(&dir, &roms, true, false, 20_000_000);
+    let ok = took.is_some() && payload().iter().enumerate().all(|(i, b)| m.read_full(LOAD_ADDR + i as u16) == *b);
+    assert!(!ok, "the bytes cannot arrive without the cartridge's VIA");
 }

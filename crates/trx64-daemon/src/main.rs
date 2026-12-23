@@ -6808,6 +6808,19 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_speeder", p, format!("DRIVE {unit} SPEEDER"))
         }
+        // Fork, P6 — `fastloader [profdos|none] [<cartridge ROM>]`.
+        "fastloader" | "fastload" => {
+            let mut toks = arg.split_whitespace();
+            let mut p = json!({});
+            if let Some(kind) = toks.next() {
+                p["kind"] = json!(kind.to_ascii_lowercase());
+                let rest: Vec<&str> = toks.collect();
+                if !rest.is_empty() {
+                    p["rom"] = json!(unquote_arg(&rest.join(" ")));
+                }
+            }
+            ("session/fastloader", p, "FASTLOADER CARTRIDGE".to_string())
+        }
         // Fork, P4 — `rom`, `rom kernal <path|default>`, `rom drive [unit] <path|default>`.
         "rom" | "roms" => {
             let target = rest.first().map(|t| t.to_ascii_lowercase());
@@ -8286,6 +8299,64 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "parallelCable": d.parallel_cable().name(),
                 "ramExpansion": trx64_core::drive::ram_expansion_name(d.ram_expansion()),
             }))
+        }
+
+        // Fork, P6 — a fast-loader cartridge in the expansion port (fastloader.rs, from
+        // Denise): `kind` "profdos" with `rom` its 8 KiB ROM file (it stands in for the
+        // KERNAL), or "none" to pull it. Session configuration like `session/rom`; setting it
+        // power-cycles the machine. Without `kind`: a report.
+        "session/fastloader" => {
+            use trx64_core::fastloader::FastloaderKind;
+            let mut st = state.lock().unwrap();
+            let report = |st: &State| {
+                let f = &st.session.custom_roms.fastloader;
+                json!({
+                    "kind": f.as_ref().map(|(k, _, _)| json!(k.name())).unwrap_or(json!("none")),
+                    "rom": f.as_ref().map(|(_, n, _)| json!(n)).unwrap_or(json!(null)),
+                    "inPort": st.session.machine.fastloader.is_some(),
+                })
+            };
+            let Some(kind) = req.params.get("kind").and_then(|v| v.as_str()).map(str::to_ascii_lowercase) else {
+                return Response::ok(id, report(&st));
+            };
+            if matches!(kind.as_str(), "none" | "off" | "out") {
+                st.session.custom_roms.fastloader = None;
+            } else {
+                let Some(k) = FastloaderKind::parse(&kind) else {
+                    return Response::err(id, -32602, format!("session/fastloader: unknown cartridge '{kind}' (profdos | none)"));
+                };
+                let rom = match req.params.get("rom").and_then(|v| v.as_str()).map(str::trim).filter(|r| !r.is_empty()) {
+                    Some(p) => match std::fs::read(p) {
+                        Ok(b) => {
+                            let name = std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string());
+                            (name, b)
+                        }
+                        Err(e) => return Response::err(id, -32602, format!("session/fastloader: {p}: {e}")),
+                    },
+                    // The kind alone keeps the ROM already chosen for it.
+                    None => match &st.session.custom_roms.fastloader {
+                        Some((old, n, b)) if *old == k => (n.clone(), b.clone()),
+                        _ => return Response::err(id, -32602, "session/fastloader: give the cartridge's ROM file"),
+                    },
+                };
+                if rom.1.len() != 0x2000 && rom.1.len() != 0x2002 {
+                    return Response::err(id, -32602, format!(
+                        "session/fastloader: {} is {} bytes; the cartridge ROM is 8192 (8194 with a load address)",
+                        rom.0, rom.1.len()
+                    ));
+                }
+                if st.session.machine.cartridge.is_some() {
+                    return Response::err(id, -32602, "session/fastloader: the expansion port holds a cartridge — detach it first");
+                }
+                st.session.custom_roms.fastloader = Some((k, rom.0, rom.1));
+            }
+            // The machine boots with the cartridge in (or out): the power-cycle composition.
+            st.audio_epoch += 1;
+            if st.session.powered {
+                do_power_off(&mut st);
+                do_power_on(&mut st);
+            }
+            Response::ok(id, report(&st))
         }
 
         // Fork, P4 — ROMs of the user's choosing in place of the ROM directory's. `target`

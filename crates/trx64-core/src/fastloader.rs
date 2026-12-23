@@ -1,0 +1,196 @@
+//! Fast-loader cartridges on the expansion port (fork, P6) — the C64 half of a drive
+//! speeder when its parallel cable runs to the expansion port instead of the user port.
+//!
+//! Ported from Denise (piciji/denise, GPL-3.0),
+//! `emulation/libc64/expansionPort/fastloader/fastloader.cpp` and the expansion branch
+//! of `System::readParallel` / `writeParallelHandshake`.
+//!
+//! # Professional DOS, expansion-port version (Denise `CartridgeIdProfDos`)
+//!
+//! * A 6522 VIA at IO2 (`$DF00-$DFFF`, registers mirrored every 16 bytes), on the C64
+//!   clock, its IRQ not wired.
+//! * The parallel cable on its port B: the pins are the wired-AND of the VIA's output
+//!   and every cabled drive's VIA1 port A (parallel.rs, the same cable as the user-port
+//!   version on the drive side).
+//! * C64 → drive strobe: CB2 going low (pulse or handshake mode on an ORB write) is the
+//!   drive VIA1's CB1 falling edge — what CIA2's PC2 is for the user-port version.
+//! * Drive → C64 strobe: the drive's `$1801` handshake is a CB1 falling edge on the
+//!   cartridge VIA — what CIA2's FLAG is for the user-port version.
+//! * The cartridge's 8 KiB ROM is the KERNAL through the "HIRAM cable" (Denise's kernal
+//!   jumper): EXROM and GAME stay high, so it maps nothing else. TRX64 swaps the
+//!   machine's KERNAL for it while the cartridge is plugged in and puts the old one back
+//!   when it comes out.
+
+use crate::viacore::{self, ViaBackend, ViaContext, VIA_DDRA, VIA_DDRB, VIA_PRA, VIA_PRB};
+
+/// Which fast-loader cartridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FastloaderKind {
+    /// Professional DOS, expansion-port version (Release 3 KERNAL).
+    #[serde(rename = "profdos")]
+    ProfDos,
+}
+
+impl FastloaderKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            FastloaderKind::ProfDos => "profdos",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+            "profdos" | "prof-dos" | "profdos-r3" | "professional-dos" | "professionaldos" => {
+                Some(FastloaderKind::ProfDos)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The cartridge VIA's port hooks: port B is the cable, CB2's falling edge is the strobe
+/// to the drives.
+struct CartViaBackend<'a> {
+    /// The cabled drives' port A, wired-AND (0xff without a cabled drive).
+    drives: u8,
+    cb2: &'a mut u32,
+    cb2_fell: &'a mut bool,
+}
+
+impl ViaBackend for CartViaBackend<'_> {
+    fn read_pra(&mut self, ctx: &ViaContext, _addr: usize) -> Option<u8> {
+        // Nothing on port A: the pins read what the VIA drives, and high as inputs.
+        Some(ctx.via[VIA_PRA] | !ctx.via[VIA_DDRA])
+    }
+
+    fn read_prb(&mut self, ctx: &ViaContext) -> Option<u8> {
+        let ddrb = ctx.via[VIA_DDRB];
+        let pins = (ctx.via[VIA_PRB] | !ddrb) & self.drives;
+        Some((ctx.via[VIA_PRB] & ddrb) | (pins & !ddrb))
+    }
+
+    fn set_cb2(&mut self, _ctx: &ViaContext, state: u32, _offset: u64) {
+        if *self.cb2 != 0 && state == 0 {
+            *self.cb2_fell = true;
+        }
+        *self.cb2 = state;
+    }
+}
+
+/// A fast-loader cartridge in the expansion port.
+#[derive(Clone)]
+pub struct FastloaderCart {
+    pub kind: FastloaderKind,
+    via: ViaContext,
+    /// CB2 as the VIA last drove it (high at reset).
+    cb2: u32,
+    /// CB2 fell since the drives last took the strobe.
+    cb2_fell: bool,
+    /// The KERNAL the cartridge stands in for, put back when it comes out.
+    pub(crate) saved_kernal: Box<[u8; 0x2000]>,
+    /// The cartridge ROM's file name, for reports.
+    pub rom_name: String,
+}
+
+/// The VIA module name inside a checkpoint's cartridge blob.
+const VIA_MODULE: &str = "FASTLOADERVIA";
+
+impl FastloaderCart {
+    pub(crate) fn new(kind: FastloaderKind, saved_kernal: Box<[u8; 0x2000]>, rom_name: String, clk: u64) -> Self {
+        let mut via = ViaContext::new();
+        via.myname = Some("FastloaderVia".to_string());
+        via.my_module_name = Some(VIA_MODULE.to_string());
+        viacore::viacore_setup_context(&mut via);
+        via.irq_line = 0;
+        via.int_num = 0;
+        viacore::viacore_init(&mut via);
+        let mut c = Self { kind, via, cb2: 1, cb2_fell: false, saved_kernal, rom_name };
+        c.reset(clk);
+        c
+    }
+
+    fn with_backend<R>(&mut self, drives: u8, f: impl FnOnce(&mut ViaContext, &mut CartViaBackend) -> R) -> R {
+        let mut b = CartViaBackend { drives, cb2: &mut self.cb2, cb2_fell: &mut self.cb2_fell };
+        f(&mut self.via, &mut b)
+    }
+
+    /// The expansion port's RESET (C64 power-on, reset): the VIA through its reset.
+    pub fn reset(&mut self, clk: u64) {
+        self.via.clk = clk;
+        self.cb2 = 1;
+        self.cb2_fell = false;
+        self.with_backend(0xff, |ctx, b| viacore::viacore_reset(ctx, b));
+    }
+
+    /// The VIA's timers and flags up to `clk`.
+    fn sync(&mut self, clk: u64, drives: u8) {
+        self.via.clk = clk;
+        self.with_backend(drives, |ctx, b| viacore::run_pending_alarms(ctx, b, clk, 0));
+    }
+
+    /// A CPU read of IO2. `drives` is the cable's drive side now.
+    pub fn read(&mut self, addr: u16, clk: u64, drives: u8) -> u8 {
+        self.sync(clk, drives);
+        self.with_backend(drives, |ctx, b| viacore::viacore_read(ctx, b, addr & 0x0f))
+    }
+
+    /// A CPU write to IO2.
+    pub fn write(&mut self, addr: u16, value: u8, clk: u64, drives: u8) {
+        self.sync(clk, drives);
+        self.with_backend(drives, |ctx, b| viacore::viacore_store(ctx, b, addr & 0x0f, value));
+    }
+
+    /// The monitor's view of a register: no side effects.
+    pub fn peek(&self, addr: u16) -> u8 {
+        viacore::viacore_peek_no_hooks(&self.via, addr & 0x0f)
+    }
+
+    /// What the cartridge puts on the cable: port B's outputs, inputs high.
+    pub fn cable_out(&self) -> u8 {
+        self.via.via[VIA_PRB] | !self.via.via[VIA_DDRB]
+    }
+
+    /// CB2 fell since the last call: the drives take a CB1 strobe.
+    pub fn take_strobe(&mut self) -> bool {
+        std::mem::take(&mut self.cb2_fell)
+    }
+
+    /// A drive's `$1801` handshake reached the cartridge: CB1 falls at `clk`.
+    pub fn drive_strobe(&mut self, clk: u64, drives: u8) {
+        self.sync(clk, drives);
+        self.with_backend(drives, |ctx, b| viacore::viacore_signal(ctx, b, viacore::VIA_SIG_CB1, viacore::VIA_SIG_FALL));
+    }
+
+    /// The VIA's state for a checkpoint (a VICE-format VIA module).
+    pub fn snapshot(&mut self, clk: u64) -> Vec<u8> {
+        self.sync(clk, 0xff);
+        let mut s = crate::vice_snapshot_stream::SnapshotT::create_in_memory();
+        self.with_backend(0xff, |ctx, b| viacore::viacore_snapshot_write_module(ctx, b, &mut s));
+        let mut out = s.to_bytes();
+        out.push(self.cb2 as u8);
+        out
+    }
+
+    /// Put the VIA back from [`Self::snapshot`].
+    pub fn restore(&mut self, blob: &[u8], clk: u64) -> Result<(), String> {
+        let (body, cb2) = blob.split_at(blob.len().saturating_sub(1));
+        self.via.clk = clk;
+        let mut s = crate::vice_snapshot_stream::SnapshotT::open_in_memory(body);
+        let rc = self.with_backend(0xff, |ctx, b| viacore::viacore_snapshot_read_module(ctx, b, &mut s));
+        if rc < 0 {
+            return Err("fastloader: the cartridge VIA module did not restore".into());
+        }
+        self.cb2 = cb2.first().copied().unwrap_or(1) as u32;
+        self.cb2_fell = false;
+        Ok(())
+    }
+}
+
+/// The C64 side of the cable: the cartridge's port B when one is in, else CIA2's port B.
+#[inline]
+pub(crate) fn c64_cable_out(cart: &Option<FastloaderCart>, cia2_pb: u8) -> u8 {
+    match cart {
+        Some(c) => c.cable_out(),
+        None => cia2_pb,
+    }
+}

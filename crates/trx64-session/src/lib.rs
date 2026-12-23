@@ -107,6 +107,9 @@ pub struct CustomRoms {
     pub kernal: Option<(String, Vec<u8>)>,
     /// A 16 or 32 KiB 1541 DOS for positions A and B.
     pub drive: [Option<(String, Vec<u8>)>; 2],
+    /// Fork, P6 — a fast-loader cartridge in the expansion port: kind, ROM name and its
+    /// 8 KiB ROM (which stands in for the KERNAL while it is in).
+    pub fastloader: Option<(trx64_core::fastloader::FastloaderKind, String, Vec<u8>)>,
 }
 
 impl CustomRoms {
@@ -115,6 +118,13 @@ impl CustomRoms {
     pub fn apply(&self, machine: &mut Machine) {
         if let Some((_, k)) = &self.kernal {
             if machine.set_kernal_bytes(k).is_ok() {
+                machine.cold_reset();
+            }
+        }
+        // After the KERNAL: the cartridge stands in for it (and gives it back when it
+        // comes out).
+        if let Some((kind, name, rom)) = &self.fastloader {
+            if machine.attach_fastloader(*kind, rom, name).is_ok() {
                 machine.cold_reset();
             }
         }

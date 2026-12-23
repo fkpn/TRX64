@@ -1771,6 +1771,16 @@ pub fn capture_runtime_checkpoint_with(
     if let Some(b) = m.drive8.ram_expansion_bytes() {
         tree["driveRamExpansion"] = ta_u8(&b);
     }
+    // Fork, P6 — a fast-loader cartridge's VIA (its ROM is the host's, like every ROM).
+    // Only written with one in, so a checkpoint without it is the one it was.
+    if let Some(f) = &m.fastloader {
+        let mut c = f.clone();
+        tree["fastloader"] = serde_json::json!({
+            "kind": f.kind.name(),
+            "rom": f.rom_name,
+            "via": ta_u8(&c.snapshot(m.clk)),
+        });
+    }
     // Spec 873 §9 — the folder devices: the device, never the disk. Unit, root path,
     // profile, line state, channels (host path + position + the unwritten chunk), the
     // command buffer, status, current directory, an open listing, boot file, read-only.
@@ -2386,6 +2396,21 @@ pub fn restore_runtime_checkpoint(
     };
     m.drive8.restore_part(&part)?;
     m.drive8.restore_ram_expansion_bytes(cp.get("driveRamExpansion").and_then(ta_u8_decode).as_deref())?;
+    // Fork, P6 — the fast-loader cartridge's VIA. The cartridge itself (and its ROM) is
+    // the host's: a node for the cartridge in the port restores its VIA, no node resets it,
+    // and a node without a cartridge in has nothing to go into.
+    let now = m.clk;
+    let node = cp.get("fastloader").filter(|v| !v.is_null());
+    if let Some(f) = m.fastloader.as_mut() {
+        match node {
+            Some(n) if n.get("kind").and_then(|k| k.as_str()) == Some(f.kind.name()) => {
+                if let Some(blob) = n.get("via").and_then(ta_u8_decode) {
+                    f.restore(&blob, now)?;
+                }
+            }
+            _ => f.reset(now),
+        }
+    }
     // Spec 871 — position B, then the device map for both.
     restore_drive_b(m, cp.get("driveB"))?;
     // Spec 875 — the host's controllers in the 1581s.

@@ -1,0 +1,140 @@
+//! The fast-loader cartridge in the expansion port (fastloader.rs): its VIA at $DF00
+//! carries the parallel cable — data on port B, CB2's fall strobes the drive's VIA1 CB1,
+//! the drive's `$1801` handshake falls on the cartridge's CB1 — its ROM stands in for
+//! the KERNAL while it is in, and its VIA rides a checkpoint.
+//!
+//! Needs the stock ROMs (`TRX64_ROM_DIR`); the stock KERNAL doubles as the cartridge's ROM
+//! so the C64 runs normally. Without them the tests print `[skip]`.
+
+use std::path::PathBuf;
+
+use trx64_core::c64re_snapshot::{capture_runtime_checkpoint, restore_runtime_checkpoint};
+use trx64_core::fastloader::FastloaderKind;
+use trx64_core::parallel::ParallelCableKind;
+use trx64_core::{Machine, NullSink};
+
+const DEFAULT_ROM_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../C64ReverseEngineeringMCP/resources/roms");
+
+fn rom_dir() -> Option<PathBuf> {
+    let d = std::env::var_os("TRX64_ROM_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_ROM_DIR));
+    let ok = ["kernal-901227-03.bin", "basic-901226-01.bin", "chargen-901225-01.bin"].iter().all(|f| d.join(f).exists())
+        && (d.join("dos1541-325302-01+901229-05.bin").exists() || d.join("1541.bin").exists());
+    if ok {
+        Some(d)
+    } else {
+        eprintln!("[skip] fastloader_cart_gate: no ROMs at {} (set TRX64_ROM_DIR)", d.display());
+        None
+    }
+}
+
+fn run(m: &mut Machine, cycles: u64) {
+    m.run_for_full(cycles, &mut NullSink, |_, _, _, _, _, _, _| {});
+}
+
+const DONE: u16 = 0xC0FF;
+
+/// Boot with the cartridge in (its ROM = the stock KERNAL) and the cable in drive 8.
+fn booted() -> Option<(Machine, Vec<u8>)> {
+    let dir = rom_dir()?;
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    let kernal = m.kernal_rom.to_vec();
+    m.attach_fastloader(FastloaderKind::ProfDos, &kernal, "stock").expect("the cartridge");
+    m.cold_reset();
+    m.drive8.set_parallel_cable(ParallelCableKind::Standard);
+    run(&mut m, 2_500_000);
+    Some((m, kernal))
+}
+
+#[test]
+fn both_strobes_and_the_data_cross_the_cartridge_via() {
+    let Some((mut m, _)) = booted() else { return };
+    // The drive: CA2 pulse mode, port A out = $3C, then a $1801 store (the handshake).
+    let drive = [
+        0xA9, 0x0A, 0x8D, 0x0C, 0x18, // LDA #$0A STA $180C  PCR: CA2 pulse, CB1 falling
+        0xA9, 0xFF, 0x8D, 0x03, 0x18, // LDA #$FF STA $1803  DDRA out
+        0xA9, 0x3C, 0x8D, 0x01, 0x18, // LDA #$3C STA $1801  data + handshake → cart CB1
+        0x4C, 0x0F, 0x03, //             JMP $030F
+    ];
+    for (i, b) in drive.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    // The C64: wait for the drive's strobe on CB1 (IFR bit 4), read port B, then send $A5
+    // with a CB2 pulse.
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x02, 0xDF, // LDA #$00 STA $DF02  DDRB in
+        0xA9, 0xA0, 0x8D, 0x0C, 0xDF, // LDA #$A0 STA $DF0C  PCR: CB2 pulse out, CB1 falling
+        // C00B
+        0xAD, 0x0D, 0xDF, //             LDA $DF0D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $C00B
+        0xAD, 0x00, 0xDF, //             LDA $DF00   (clears CB1)
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xA9, 0xFF, 0x8D, 0x02, 0xDF, // LDA #$FF STA $DF02  DDRB out
+        0xA9, 0xA5, 0x8D, 0x00, 0xDF, // LDA #$A5 STA $DF00  data + CB2 pulse → drive CB1
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x28, 0xC0, //             JMP $C028
+    ];
+    m.poke(DONE, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    run(&mut m, 100_000);
+    assert_eq!(m.read_full(DONE), 1, "the C64 saw the drive's strobe on the cartridge's CB1");
+    assert_eq!(m.read_full(0xC0FE), 0x3C, "and read the drive's byte on port B");
+    assert_eq!(m.fastloader.as_ref().unwrap().cable_out(), 0xA5);
+    assert_ne!(m.drive8.drive_peek(0x180D) & 0x10, 0, "CB2's pulse fell on the drive's VIA1 CB1");
+    assert_eq!(m.drive8.drive_peek(0x180F) & 0xA5, 0xA5 & 0x3C, "the drive sees the wired-AND");
+}
+
+#[test]
+fn pulling_the_cartridge_gives_the_kernal_back() {
+    let Some((mut m, kernal)) = booted() else { return };
+    m.kernal_rom.copy_from_slice(&[0xEA; 0x2000]); // something else in the cartridge's place
+    m.detach_fastloader();
+    assert!(m.fastloader.is_none());
+    // The machine's KERNAL is the one the cartridge stood in for (the boot one), not
+    // whatever the cartridge left in `kernal_rom`.
+    assert_eq!(&m.kernal_rom[..], &kernal[..]);
+}
+
+#[test]
+fn the_cartridge_via_rides_a_checkpoint() {
+    let Some((mut m, kernal)) = booted() else { return };
+    let c64 = [
+        0xA9, 0xFF, 0x8D, 0x02, 0xDF, // DDRB out
+        0xA9, 0x5A, 0x8D, 0x00, 0xDF, // PRB = $5A
+        0xA9, 0xE0, 0x8D, 0x0C, 0xDF, // PCR = $E0
+        0x4C, 0x0F, 0xC0,
+    ];
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    run(&mut m, 1_000);
+    let cp = capture_runtime_checkpoint(&m, "", "", None, None, None, None);
+    assert_eq!(cp["fastloader"]["kind"], "profdos");
+
+    let dir = rom_dir().unwrap();
+    let mut m2 = Machine::new();
+    m2.boot_from_dir(&dir).expect("boot ROMs");
+    m2.attach_fastloader(FastloaderKind::ProfDos, &kernal, "stock").unwrap();
+    m2.cold_reset();
+    restore_runtime_checkpoint(&mut m2, &cp).expect("restore");
+    let f = m2.fastloader.as_ref().unwrap();
+    assert_eq!(f.cable_out(), 0x5A);
+    assert_eq!(f.peek(0xDF0C), 0xE0);
+
+    // No node: the cartridge's VIA comes back from reset.
+    let mut old = cp.clone();
+    old.as_object_mut().unwrap().remove("fastloader");
+    restore_runtime_checkpoint(&mut m2, &old).expect("restore old");
+    assert_eq!(m2.fastloader.as_ref().unwrap().cable_out(), 0xff);
+}
+
+#[test]
+fn a_rom_of_the_wrong_size_is_refused() {
+    let mut m = Machine::new();
+    assert!(m.attach_fastloader(FastloaderKind::ProfDos, &[0; 100], "x").is_err());
+    assert!(m.attach_fastloader(FastloaderKind::ProfDos, &[0; 0x2002], "prg").is_ok(), "a PRG load address is dropped");
+}

@@ -82,6 +82,16 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     speeder_rom: Option<PathBuf>,
 
+    /// Plug a fast-loader cartridge into the expansion port (fork, P6): `profdos` (the
+    /// Professional DOS expansion-port version), with `--fastloader-rom`. Its ROM stands
+    /// in for the KERNAL. Live: `/fastloader profdos <rom>|none`.
+    #[arg(long, value_name = "KIND")]
+    fastloader: Option<String>,
+
+    /// The fast-loader cartridge's 8 KiB ROM.
+    #[arg(long, value_name = "FILE")]
+    fastloader_rom: Option<PathBuf>,
+
     /// ROM directory (KERNAL/BASIC/CHARGEN + 1541). Defaults to
     /// $C64RE_ROOT/resources/roms (matching the daemon's resolution).
     #[arg(long)]
@@ -641,6 +651,16 @@ fn main() {
             std::process::exit(2);
         }
     }
+    if let Some(kind) = &cli.fastloader {
+        let mut p = serde_json::json!({ "kind": kind });
+        if let Some(r) = &cli.fastloader_rom {
+            p["rom"] = serde_json::json!(r.to_string_lossy());
+        }
+        if let Err(e) = engine.rpc("session/fastloader", p) {
+            eprintln!("--fastloader: {e}");
+            std::process::exit(2);
+        }
+    }
     for (flag, target, path) in [("--kernal", "kernal", &cli.kernal), ("--drive-rom", "drive", &cli.drive_rom)] {
         if let Some(p) = path {
             let params = serde_json::json!({ "target": target, "unit": 8, "path": p.to_string_lossy() });
@@ -650,7 +670,7 @@ fn main() {
             }
         }
     }
-    if cli.kernal.is_some() || cli.drive_rom.is_some() {
+    if cli.kernal.is_some() || cli.drive_rom.is_some() || cli.fastloader.is_some() {
         let _ = engine.exec_line("/run");
     }
 
