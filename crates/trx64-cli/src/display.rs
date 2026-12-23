@@ -238,7 +238,8 @@ pub const HELP: &str = "\
 /display fullscreen borderless|exclusive|on|off
                                borderless: desktop mode (use with VRR) · exclusive: switch the
                                monitor to 50 Hz (PAL) / 59.94-60 Hz (NTSC) — for displays without
-                               VRR, together with `sync vsync`. Alt+Enter toggles.
+                               VRR, together with `sync vsync`; on Windows it renders through
+                               Vulkan (with --gpu-backend auto). Alt+Enter toggles.
 (renderer and graphics API are chosen at launch: --renderer gpu|soft, --gpu-backend)";
 
 #[cfg(test)]

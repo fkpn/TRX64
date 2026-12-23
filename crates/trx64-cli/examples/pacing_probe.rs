@@ -4,7 +4,10 @@
 //!
 //!   cargo run --release -p trx64-cli --example pacing_probe -- --rom-dir <roms> [--seconds 10]
 //!       [--sync vrr|vsync|timer] [--model c64-ntsc] [--backend auto|dx12|vulkan]
-//!       [--fullscreen borderless|exclusive] [--list-modes]
+//!       [--fullscreen borderless|exclusive] [--toggle-after S] [--list-modes]
+//!
+//! `--toggle-after S` flips fullscreen on/off S seconds in (as Alt+Enter does); with
+//! `--fullscreen K` it starts windowed, so the switch into K happens at run time.
 //!
 //! On a G-Sync/FreeSync display in `vrr` mode, "shown" should read ~19.950 ms (50.125 Hz)
 //! for PAL and ~16.715 ms (59.826 Hz) for NTSC, with a spread well under a millisecond.
@@ -38,6 +41,8 @@ struct Probe {
     until: Instant,
     seconds: u64,
     list_modes: bool,
+    toggle_after: Option<u64>,
+    toggle_at: Option<Instant>,
 }
 
 /// Which modes each monitor offers, and which one exclusive fullscreen would take.
@@ -106,10 +111,15 @@ impl ApplicationHandler<Ev> for Probe {
         }
         self.window = Some(window);
         self.until = Instant::now() + Duration::from_secs(self.seconds);
+        self.toggle_at = self.toggle_after.map(|t| Instant::now() + Duration::from_secs(t));
         el.set_control_flow(ControlFlow::WaitUntil(self.until));
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, _ev: Ev) {
+        if self.toggle_at.is_some_and(|t| Instant::now() >= t) {
+            self.toggle_at = None;
+            self.engine.display().update(|s| s.fullscreen = !s.fullscreen);
+        }
         if let Some(g) = &mut self.gpu {
             g.on_frame_ready();
         }
@@ -146,8 +156,23 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+/// wgpu reports why a swapchain call failed only through `log`; print warnings and up.
+struct StderrLog;
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let _ = log::set_logger(&StderrLog).map(|()| log::set_max_level(log::LevelFilter::Warn));
     let rom_dir = arg(&args, "--rom-dir").map(PathBuf::from).unwrap_or_else(trx64_cli::default_rom_dir);
     let seconds: u64 = arg(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10);
     let sync = arg(&args, "--sync").and_then(|s| PaceMode::parse(&s)).unwrap_or(PaceMode::Vrr);
@@ -156,6 +181,7 @@ fn main() {
     let model = trx64_core::model::resolve(&model_name).unwrap_or_else(|e| panic!("{e}"));
     let fullscreen = arg(&args, "--fullscreen").and_then(|s| trx64_cli::display::FullscreenKind::parse(&s));
     let list_modes = args.iter().any(|a| a == "--list-modes");
+    let toggle_after: Option<u64> = arg(&args, "--toggle-after").and_then(|s| s.parse().ok());
 
     let engine = trx64_cli::boot_engine_with_model(&rom_dir, model).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -168,10 +194,9 @@ fn main() {
         s.backend = backend;
         if let Some(k) = fullscreen {
             s.fullscreen_kind = k;
-            s.fullscreen = true;
+            s.fullscreen = toggle_after.is_none();
         }
     });
-
 
     let event_loop = EventLoop::<Ev>::with_user_event().build().expect("event loop");
     let mut probe = Probe {
@@ -183,6 +208,8 @@ fn main() {
         until: Instant::now() + Duration::from_secs(seconds),
         seconds,
         list_modes,
+        toggle_after,
+        toggle_at: None,
     };
     let t0 = Instant::now();
     let c0 = trx64_daemon::machine_model(engine.shared_state()).timing;

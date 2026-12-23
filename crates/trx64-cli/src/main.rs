@@ -93,7 +93,9 @@ struct Cli {
     /// Open the emulator window fullscreen. `borderless`: over the desktop at its mode
     /// (use with VRR). `exclusive`: switch the monitor to 50 Hz (PAL) or 59.94/60 Hz
     /// (NTSC) — for displays without VRR, together with `--sync vsync`. Alt+Enter
-    /// toggles fullscreen of this kind; without the flag it toggles borderless.
+    /// toggles fullscreen of this kind; without the flag it toggles borderless. On
+    /// Windows, exclusive renders through Vulkan with `--gpu-backend auto` (DXGI cannot
+    /// make a swapchain after the mode switch).
     #[arg(long, value_parser = ["borderless", "exclusive"])]
     fullscreen: Option<String>,
 

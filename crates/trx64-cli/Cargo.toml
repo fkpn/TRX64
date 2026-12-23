@@ -65,3 +65,6 @@ rtrb = "0.4"
 [target.'cfg(windows)'.dependencies]
 # High-resolution waitable timer + MMCSS registration for the frame pacer.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security"] }
+
+[dev-dependencies]
+log = "0.4"

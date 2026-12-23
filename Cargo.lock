@@ -3572,6 +3572,7 @@ dependencies = [
  "clap",
  "cpal",
  "crossterm",
+ "log",
  "ratatui",
  "rtrb",
  "serde_json",

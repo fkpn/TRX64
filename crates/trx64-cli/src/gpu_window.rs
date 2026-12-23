@@ -19,7 +19,11 @@ use crate::pacer::{Frame, PaceMode, Pacer};
 pub struct GpuWindow {
     engine: Engine,
     window: Arc<Window>,
-    renderer: trx64_gpu::Renderer,
+    /// `None` only for the moment a backend change replaces it (the old swapchain must be
+    /// gone before the new one is made on the same window).
+    renderer: Option<trx64_gpu::Renderer>,
+    /// The backend the renderer was made for (see [`wanted_backend`]).
+    backend: trx64_gpu::BackendPref,
     pacer: Pacer,
     frame: Frame,
     settings: DisplaySettings,
@@ -41,23 +45,32 @@ impl GpuWindow {
         if settings.renderer != RendererKind::Gpu {
             return Err("renderer: soft".into());
         }
-        let size = window.inner_size();
+        // Enter fullscreen before the swapchain exists, so it is created once at the final
+        // size and mode instead of being rebuilt in the middle of a display-mode switch.
+        let mut fullscreen_note =
+            if settings.fullscreen { apply_fullscreen(&window, &settings, model_hz(engine)) } else { String::new() };
         let ntsc = is_ntsc(engine);
-        let mut renderer = trx64_gpu::Renderer::new(
-            window.clone(),
-            size.width,
-            size.height,
-            settings.backend,
-            gpu_sync(settings.sync),
-            look(&settings, ntsc),
-        )?;
-        renderer.set_palette(&trx64_core::render::COLODORE);
+        let mut backend = wanted_backend(&settings);
+        let renderer = match build_renderer(&window, &settings, ntsc, backend) {
+            Ok(r) => r,
+            Err(e) if settings.fullscreen && settings.fullscreen_kind == FullscreenKind::Exclusive => {
+                // No swapchain in the exclusive mode (no Vulkan, or DX12 asked for by name):
+                // go borderless, which every backend handles, on the backend asked for.
+                let borderless = DisplaySettings { fullscreen_kind: FullscreenKind::Borderless, ..settings };
+                apply_fullscreen(&window, &borderless, model_hz(engine));
+                fullscreen_note = format!("borderless — exclusive fullscreen failed on {backend:?} ({e})");
+                backend = settings.backend;
+                build_renderer(&window, &settings, ntsc, backend)?
+            }
+            Err(e) => return Err(e),
+        };
         // The pacer starts last: from here on it, not the wall-clock pump, runs the machine.
         let pacer = Pacer::start(engine.clone(), settings.sync, notify);
         let mut g = GpuWindow {
             engine: engine.clone(),
             window,
-            renderer,
+            renderer: Some(renderer),
+            backend,
             pacer,
             frame: Frame::default(),
             settings,
@@ -67,11 +80,8 @@ impl GpuWindow {
             presents: 0,
             skipped: 0,
             audio: None,
-            fullscreen_note: String::new(),
+            fullscreen_note,
         };
-        if g.settings.fullscreen {
-            g.fullscreen_note = apply_fullscreen(&g.window, &g.settings, model_hz(engine));
-        }
         g.publish_status();
         Ok(g)
     }
@@ -91,12 +101,16 @@ impl GpuWindow {
                 // A model switch: PAL ↔ NTSC have different true pixel aspects — and, in
                 // exclusive fullscreen, want a different display mode (50 vs 59.94/60 Hz).
                 self.ntsc = ntsc;
-                self.renderer.set_look(look(&self.settings, ntsc));
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_look(look(&self.settings, ntsc));
+                }
                 if self.settings.fullscreen && self.settings.fullscreen_kind == FullscreenKind::Exclusive {
                     self.fullscreen_note = apply_fullscreen(&self.window, &self.settings, model_hz(&self.engine));
                 }
             }
-            self.renderer.upload_indices(&f.indices, f.width, f.height);
+            if let Some(r) = self.renderer.as_mut() {
+                r.upload_indices(&f.indices, f.width, f.height);
+            }
             self.present();
         }
         if self.last_status.elapsed() >= Duration::from_millis(500) {
@@ -110,16 +124,18 @@ impl GpuWindow {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.renderer.resize(width, height);
+        if let Some(r) = self.renderer.as_mut() {
+            r.resize(width, height);
+        }
     }
 
     fn present(&mut self) {
-        match self.renderer.render() {
-            Ok(p) => {
+        match self.renderer.as_mut().map(|r| r.render()) {
+            Some(Ok(p)) => {
                 self.presents += 1;
                 self.pacer.presented(p.at);
             }
-            Err(_) => self.skipped += 1,
+            _ => self.skipped += 1,
         }
     }
 
@@ -133,15 +149,62 @@ impl GpuWindow {
         self.generation = generation;
         let s = self.engine.display().get();
         if s.sync != self.settings.sync {
-            self.renderer.set_sync(gpu_sync(s.sync));
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_sync(gpu_sync(s.sync));
+            }
             self.pacer.set_mode(s.sync);
         }
         if (s.fullscreen, s.fullscreen_kind) != (self.settings.fullscreen, self.settings.fullscreen_kind) {
-            self.fullscreen_note = apply_fullscreen(&self.window, &s, model_hz(&self.engine));
+            // Entering exclusive may need a backend change first (DX12 cannot make a
+            // swapchain once the display mode has changed); leaving it, afterwards.
+            let to_vulkan = wanted_backend(&s) != self.backend && wanted_backend(&s) == trx64_gpu::BackendPref::Vulkan;
+            let mut problem = if to_vulkan { self.switch_backend(&s) } else { None };
+            let note = apply_fullscreen(&self.window, &s, model_hz(&self.engine));
+            if !to_vulkan {
+                problem = self.switch_backend(&s);
+            }
+            self.fullscreen_note = match problem {
+                Some(p) if note.is_empty() => p,
+                Some(p) => format!("{note}; {p}"),
+                None => note,
+            };
         }
         self.settings = s;
-        self.renderer.set_look(look(&s, self.ntsc));
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_look(look(&s, self.ntsc));
+        }
         self.publish_status();
+    }
+
+    /// Make the renderer use [`wanted_backend`]`(s)`, rebuilding it if needed. The old
+    /// one is dropped first: two swapchains on one window conflict. Returns a note when
+    /// it could not do what was wanted.
+    fn switch_backend(&mut self, s: &DisplaySettings) -> Option<String> {
+        let want = wanted_backend(s);
+        if want == self.backend && self.renderer.is_some() {
+            return None;
+        }
+        self.renderer = None;
+        let (built, mut problem) = match build_renderer(&self.window, s, self.ntsc, want) {
+            Ok(r) => {
+                self.backend = want;
+                (Ok(r), None)
+            }
+            Err(e) => (
+                build_renderer(&self.window, s, self.ntsc, self.backend),
+                Some(format!("{want:?} unavailable, staying on {:?}: {e}", self.backend)),
+            ),
+        };
+        match built {
+            Ok(mut r) => {
+                if self.frame.width > 0 {
+                    r.upload_indices(&self.frame.indices, self.frame.width, self.frame.height);
+                }
+                self.renderer = Some(r);
+            }
+            Err(e) => problem = Some(format!("GPU renderer lost: {e}")),
+        }
+        problem
     }
 
     fn publish_status(&mut self) {
@@ -149,7 +212,12 @@ impl GpuWindow {
         // The monitor can change (the window was dragged); vsync mode needs its rate.
         let mhz = self.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(0);
         self.pacer.set_display_mhz(mhz);
-        let info = self.renderer.info();
+        let Some(renderer) = self.renderer.as_ref() else {
+            self.engine.display().set_status(format!("  gpu:      no renderer — {}", self.fullscreen_note));
+            return;
+        };
+        let info = renderer.info();
+        let supports_vrr = renderer.supports(trx64_gpu::Sync::Vrr);
         let (emu, pres) = self.pacer.stats();
         let rate = |s: Option<(f64, f64, usize)>| match s {
             Some((mean, sd, n)) if mean > 0.0 => {
@@ -158,7 +226,7 @@ impl GpuWindow {
             _ => "—".to_string(),
         };
         let t = trx64_daemon::machine_model(self.engine.shared_state()).timing;
-        let vrr_note = if self.settings.sync == PaceMode::Vrr && !self.renderer.supports(trx64_gpu::Sync::Vrr) {
+        let vrr_note = if self.settings.sync == PaceMode::Vrr && !supports_vrr {
             "\n  WARNING:  this surface cannot present with tearing allowed, so VRR cannot follow the C64 rate"
         } else {
             ""
@@ -187,9 +255,13 @@ impl GpuWindow {
         } else {
             ""
         };
+        let gpu_note = match &info.last_error {
+            Some(e) => format!("\n  NOTE:     last GPU error (recovered): {e}"),
+            None => String::new(),
+        };
         let v = info.viewport;
         self.engine.display().set_status(format!(
-            "  gpu:      {} ({})\n  present:  {} (offered: {}), display {display}, fullscreen {fullscreen}\n  surface:  {}×{}, picture {}×{} at ({},{})\n  target:   {:.4} Hz ({:.4} ms)\n  emulated: {}\n  shown:    {}\n  frames:   {} presented, {} skipped, {} never shown\n  audio:    {audio}{vrr_note}{vsync_note}{exclusive_vrr_note}",
+            "  gpu:      {} ({})\n  present:  {} (offered: {}), display {display}, fullscreen {fullscreen}\n  surface:  {}×{}, picture {}×{} at ({},{})\n  target:   {:.4} Hz ({:.4} ms)\n  emulated: {}\n  shown:    {}\n  frames:   {} presented, {} skipped, {} never shown\n  audio:    {audio}{vrr_note}{vsync_note}{exclusive_vrr_note}{gpu_note}",
             info.adapter,
             info.backend,
             info.present_mode,
@@ -261,6 +333,30 @@ pub fn apply_fullscreen(window: &Window, s: &DisplaySettings, target_hz: f64) ->
 /// The running model's exact frame rate.
 pub fn model_hz(engine: &Engine) -> f64 {
     trx64_daemon::machine_model(engine.shared_state()).timing.frame_rate
+}
+
+/// The backend to use for `s`. In `auto` on Windows, exclusive fullscreen runs on
+/// Vulkan: once winit has switched the display mode, DXGI refuses to create a swapchain
+/// for the window (`DXGI_ERROR_INVALID_CALL`), and wgpu re-creates it on every resize.
+fn wanted_backend(s: &DisplaySettings) -> trx64_gpu::BackendPref {
+    let exclusive = s.fullscreen && s.fullscreen_kind == FullscreenKind::Exclusive;
+    if cfg!(windows) && exclusive && s.backend == trx64_gpu::BackendPref::Auto {
+        trx64_gpu::BackendPref::Vulkan
+    } else {
+        s.backend
+    }
+}
+
+fn build_renderer(
+    window: &Arc<Window>,
+    s: &DisplaySettings,
+    ntsc: bool,
+    backend: trx64_gpu::BackendPref,
+) -> Result<trx64_gpu::Renderer, String> {
+    let size = window.inner_size();
+    let mut r = trx64_gpu::Renderer::new(window.clone(), size.width, size.height, backend, gpu_sync(s.sync), look(s, ntsc))?;
+    r.set_palette(&trx64_core::render::COLODORE);
+    Ok(r)
 }
 
 fn gpu_sync(mode: PaceMode) -> trx64_gpu::Sync {

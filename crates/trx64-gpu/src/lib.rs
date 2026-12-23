@@ -19,6 +19,7 @@
 
 pub mod viewport;
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub use viewport::{c64_par, place, Rect, Scale};
@@ -122,6 +123,9 @@ pub struct Info {
     pub present_modes: Vec<String>,
     pub surface: (u32, u32),
     pub viewport: Rect,
+    /// The last GPU error that was caught instead of aborting (e.g. a swapchain resize
+    /// refused during a display-mode switch), if any.
+    pub last_error: Option<String>,
 }
 
 #[repr(C)]
@@ -164,6 +168,12 @@ pub struct Renderer {
     viewport: Rect,
     /// A frame has been uploaded since creation (until then, render clears to black).
     has_frame: bool,
+    /// The last `configure` failed (DXGI refuses `ResizeBuffers` while the window is
+    /// mid display-mode switch); retry before the next frame.
+    needs_configure: bool,
+    /// Errors nothing else captured. wgpu's default handler panics; a display hiccup
+    /// must not take the emulator down, so they are recorded here instead.
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 /// Why a frame was not presented.
@@ -184,6 +194,20 @@ impl std::fmt::Display for RenderError {
             RenderError::Fatal(e) => write!(f, "{e}"),
         }
     }
+}
+
+/// Configure the surface inside a validation scope, so a refusal comes back as a value
+/// instead of reaching the uncaptured-error handler.
+fn try_configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Option<String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    pollster::block_on(scope.pop()).map(|e| one_line(&e))
+}
+
+/// wgpu errors print over several lines ("Validation Error / Caused by: / …"); fold them
+/// into one for a status line.
+fn one_line(e: &wgpu::Error) -> String {
+    e.to_string().lines().map(str::trim).filter(|l| !l.is_empty() && *l != "Caused by:").collect::<Vec<_>>().join(": ")
 }
 
 impl Renderer {
@@ -213,6 +237,13 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|e| format!("request device: {e}"))?;
+        let last_error: Arc<Mutex<Option<String>>> = Arc::default();
+        {
+            let sink = last_error.clone();
+            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+                *sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(one_line(&e));
+            }));
+        }
 
         let caps = surface.get_capabilities(&adapter);
         // A non-sRGB swapchain: the palette is sRGB-encoded bytes and nothing blends, so
@@ -234,7 +265,9 @@ impl Renderer {
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
-        surface.configure(&device, &config);
+        if let Some(e) = try_configure(&surface, &device, &config) {
+            return Err(format!("configure surface: {e}"));
+        }
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trx64-gpu shaders"),
@@ -344,6 +377,8 @@ impl Renderer {
             src_size: (1, 1),
             viewport: Rect { x: 0, y: 0, w: width, h: height },
             has_frame: false,
+            needs_configure: false,
+            last_error,
         };
         r.set_palette(&[[0, 0, 0]; 16]);
         r.update_viewport();
@@ -359,6 +394,24 @@ impl Renderer {
             present_modes: self.caps.present_modes.iter().map(|m| format!("{m:?}")).collect(),
             surface: (self.config.width, self.config.height),
             viewport: self.viewport,
+            last_error: self.last_error.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        }
+    }
+
+    /// (Re)configure the swapchain. A failure is not fatal: it is recorded and retried
+    /// before the next frame. Returns whether the surface is usable now.
+    fn configure(&mut self) -> bool {
+        match try_configure(&self.surface, &self.device, &self.config) {
+            None => {
+                self.needs_configure = false;
+                true
+            }
+            Some(e) => {
+                self.needs_configure = true;
+                *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("configure {}x{}: {e}", self.config.width, self.config.height));
+                false
+            }
         }
     }
 
@@ -377,7 +430,7 @@ impl Renderer {
         let mode = pick_present_mode(&self.caps, sync);
         if mode != self.config.present_mode {
             self.config.present_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+            self.configure();
         }
     }
 
@@ -398,7 +451,7 @@ impl Renderer {
         if (width, height) != (self.config.width, self.config.height) {
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            self.configure();
             self.update_viewport();
         }
     }
@@ -457,19 +510,22 @@ impl Renderer {
         if self.config.width == 0 || self.config.height == 0 {
             return Err(RenderError::Skipped);
         }
+        if self.needs_configure && !self.configure() {
+            return Err(RenderError::Skipped);
+        }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                 // Still presentable; reconfigure afterwards so the next one is optimal.
                 let p = self.draw_and_present(t);
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 return Ok(p);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Err(RenderError::Skipped)
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 return Err(RenderError::Reconfigured);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
