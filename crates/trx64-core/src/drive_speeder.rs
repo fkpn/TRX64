@@ -31,6 +31,13 @@
 //! the clock (`A2` set: 2 MHz). There is no automatic mode. The board powers on at 1 MHz
 //! on the fast bank.
 //!
+//! # The Phantom (Denise `speeder == 17`, the Phantom patch)
+//!
+//! Trilogic's board: a 32 KiB ROM at `$8000-$FFFF`, 8 KiB of RAM at `$6000-$7FFF`, a third
+//! VIA at `$1A00` and its own GCR group counter. Its ROM is held here; the rest of the
+//! board, and its whole memory map, is the drive's (phantom.rs), as it switches off with
+//! its VIA's PB5.
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -66,6 +73,10 @@ pub enum SpeederKind {
     /// and its own clock-control decoding.
     #[serde(rename = "diskdemon")]
     DiskDemon,
+    /// Trilogic The Phantom (Denise "Phantom 1541"): 32 KiB ROM, 8 KiB RAM, a third VIA
+    /// and a GCR group counter (phantom.rs).
+    #[serde(rename = "phantom")]
+    Phantom,
 }
 
 impl SpeederKind {
@@ -74,6 +85,7 @@ impl SpeederKind {
             SpeederKind::None => "none",
             SpeederKind::ProfDosR3R4 => "profdos-r3r4",
             SpeederKind::DiskDemon => "diskdemon",
+            SpeederKind::Phantom => "phantom",
         }
     }
 
@@ -84,6 +96,7 @@ impl SpeederKind {
                 Some(SpeederKind::ProfDosR3R4)
             }
             "diskdemon" | "disk-demon" => Some(SpeederKind::DiskDemon),
+            "phantom" | "the-phantom" | "trilogic-phantom" => Some(SpeederKind::Phantom),
             _ => None,
         }
     }
@@ -94,11 +107,12 @@ impl SpeederKind {
             SpeederKind::None => &[],
             SpeederKind::ProfDosR3R4 => &[PROFDOS_ROM_SIZE, 2 * PROFDOS_ROM_SIZE],
             SpeederKind::DiskDemon => &[2 * PROFDOS_ROM_SIZE],
+            SpeederKind::Phantom => &[crate::phantom::PHANTOM_ROM_SIZE],
         }
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | none";
 }
 
 /// The board's state for a checkpoint ([`crate::drive::DrivePart`]).
@@ -216,7 +230,7 @@ impl Speeder {
     /// The board ROM byte at `off` (masked to the ROM), with the drive ROM's 16 KiB DOS
     /// standing in when no board ROM is loaded.
     #[inline]
-    fn rom_byte(&self, drive_rom: &[u8; 0x8000], off: usize) -> u8 {
+    pub(crate) fn rom_byte(&self, drive_rom: &[u8; 0x8000], off: usize) -> u8 {
         match &self.rom {
             Some(r) => r[off & (r.len() - 1)],
             None => drive_rom[0x4000 | (off & 0x3fff)],
@@ -290,6 +304,8 @@ impl Speeder {
                 0xe000 => Access::Value(self.top_byte(drive_rom, addr)),
                 _ => Access::Pass,
             },
+            // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
+            SpeederKind::Phantom => Access::Pass,
         }
     }
 
@@ -327,6 +343,7 @@ impl Speeder {
                 }
                 Access::Pass
             }
+            SpeederKind::Phantom => Access::Pass,
         }
     }
 
@@ -339,6 +356,7 @@ impl Speeder {
                 0xe000 => Some(self.top_byte(drive_rom, addr)),
                 _ => None,
             },
+            SpeederKind::Phantom => None,
         }
     }
 
@@ -503,7 +521,8 @@ mod tests {
     fn names_parse() {
         assert_eq!(SpeederKind::parse("ProfDOS-R4"), Some(SpeederKind::ProfDosR3R4));
         assert_eq!(SpeederKind::parse("off"), Some(SpeederKind::None));
-        assert_eq!(SpeederKind::parse("phantom"), None);
+        assert_eq!(SpeederKind::parse("The Phantom"), Some(SpeederKind::Phantom));
+        assert_eq!(SpeederKind::parse("warp9"), None);
     }
 }
 

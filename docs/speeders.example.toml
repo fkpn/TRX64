@@ -113,6 +113,14 @@ expanded   = "DiskDemon/Expansion port/DiskDemon_drive_v4.4.bin"
 kernal     = "DiskDemon/Expansion port/DiskDemon_kernal_expport_v4.4.bin"
 fastloader = "profdos"
 
+# Trilogic The Phantom: the 8 KiB RAM at $6000 is on the board itself, so no driveram.
+[phantom]
+name       = "Trilogic The Phantom"
+parallel   = "standard"
+driveboard = "phantom"
+expanded   = "Phantom/Intel.27256.Drive.Board.EPROM.cachefix.bin"
+kernal     = "Phantom/Phantom.Kernal.V1.07.bin"
+
 # Not built yet: the board below.
 # [profdos-v1]
 # name       = "Professional DOS v1"
@@ -132,5 +140,3 @@ fastloader = "profdos"
 # [turbotrans]   driveboard = "turbotrans", expanded = TurboTrans/expanded_v34.rom, fastloader = "turbotrans"
 # [stardos]      fastloader = "stardos"
 # [supercard]    driveboard = "supercard" (8 KiB drive RAM + ROM), no KERNAL
-# [phantom]      driveboard = "phantom", expanded = Phantom/Intel.27256.Drive.Board.EPROM.cachefix.bin,
-#                kernal = Phantom/Phantom.Kernal.V1.07.bin, parallel = "standard"

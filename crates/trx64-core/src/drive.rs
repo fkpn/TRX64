@@ -221,6 +221,8 @@ struct DriveBus<'a> {
     exp_ram: &'a mut [Option<Box<[u8; 0x2000]>>; 5],
     /// The speeder board (drive_speeder.rs), consulted before the stock map.
     speeder: &'a mut crate::drive_speeder::Speeder,
+    /// The Phantom board's VIA and RAM (phantom.rs), with that board fitted.
+    phantom: Option<&'a mut crate::phantom::PhantomBoard>,
 }
 
 /// Parse a RAM expansion bank list into a [`Drive1541::ram_expansion`] mask: `none`/`off`/`0`,
@@ -273,6 +275,84 @@ impl<'a> DriveBus<'a> {
             self.rotation.rotate_disk(clk);
         }
         self.rotation.frequency = self.speeder.is_fast() as usize;
+    }
+
+    /// The Phantom's U10 pins: the read shifter now and the raw write-protect sensor.
+    #[inline]
+    fn phantom_pins(&mut self, clk: u64) -> (u16, u8) {
+        let wps = if self.rotation.writeprotect_sense(clk) != 0 { 0x10 } else { 0 };
+        ((self.rotation.last_read_data & 0x3ff) as u16, wps)
+    }
+
+    /// Bring the disk up to `clk` and hand the Phantom's U10 what its counter did since.
+    fn phantom_sync(&mut self, clk: u64) {
+        if self.rotation.image.is_some() {
+            self.rotation.rotate_disk(clk);
+        }
+        let (rb, wps) = self.phantom_pins(clk);
+        if let (Some(ph), Some(g)) = (self.phantom.as_deref_mut(), self.rotation.phantom.as_mut()) {
+            ph.take(g, rb, wps, clk);
+        }
+    }
+
+    /// The counter's inputs after a write to U10 or VIA1.
+    #[inline]
+    fn phantom_inputs(&mut self) {
+        if let (Some(ph), Some(g)) = (self.phantom.as_deref(), self.rotation.phantom.as_mut()) {
+            ph.inputs(self.via1, g);
+        }
+    }
+
+    /// A read the Phantom decodes while it is on (phantom.rs): its ROM at `$8000-$FFFF`,
+    /// U10 at `$1A00-$1BFF` (and `$3A00`), RAM at `$6000-$7FFF` with `$4000-$5FFF` open.
+    #[inline]
+    fn phantom_read(&mut self, addr: u16) -> Option<u8> {
+        if !self.phantom.as_deref().is_some_and(|p| p.enabled()) {
+            return None;
+        }
+        if addr & 0x8000 != 0 {
+            return Some(self.speeder.rom_byte(self.rom, (addr & 0x7fff) as usize));
+        }
+        if addr & 0xde00 == 0x1a00 {
+            let clk = self.clk();
+            self.phantom_sync(clk);
+            let (rb, wps) = self.phantom_pins(clk);
+            return self.phantom.as_deref_mut().map(|p| p.read(addr, rb, wps));
+        }
+        if addr & 0xc000 == 0x4000 {
+            return Some(match (addr & 0x2000 != 0, self.phantom.as_deref()) {
+                (true, Some(p)) => p.ram[(addr & 0x1fff) as usize],
+                _ => *self.cpu_last_data,
+            });
+        }
+        None
+    }
+
+    /// A write the Phantom takes while it is on. Returns whether it took it.
+    #[inline]
+    fn phantom_write(&mut self, addr: u16, val: u8) -> bool {
+        if !self.phantom.as_deref().is_some_and(|p| p.enabled()) {
+            return false;
+        }
+        if addr & 0xde00 == 0x1a00 {
+            let clk = self.clk();
+            self.phantom_sync(clk);
+            let (rb, wps) = self.phantom_pins(clk);
+            if let Some(p) = self.phantom.as_deref_mut() {
+                p.write(addr, val, rb, wps);
+            }
+            self.phantom_inputs();
+            return true;
+        }
+        if addr & 0xc000 == 0x4000 {
+            if addr & 0x2000 != 0 {
+                if let Some(p) = self.phantom.as_deref_mut() {
+                    p.ram[(addr & 0x1fff) as usize] = val;
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Live drive clock at the current access (= `*clk_ptr`). See `clk_ptr`.
@@ -337,7 +417,18 @@ impl<'a> DriveBus<'a> {
     /// fold reads the live `ctx.clk`/iecbus state.
     #[inline]
     fn via1_store(&mut self, addr: u16, val: u8) {
+        if self.phantom.is_some() {
+            // The Phantom's counter takes its group size from CB2: the bits before the
+            // write count with the old one.
+            let clk = self.clk();
+            if self.rotation.image.is_some() {
+                self.rotation.rotate_disk(clk);
+            }
+        }
         self.via1_with_backend(|ctx, b| viacore::viacore_store(ctx, b, addr, val));
+        if self.phantom.is_some() {
+            self.phantom_inputs();
+        }
     }
 
     /// VIA1 register read (= viacore_read via the via1d1541 backend).
@@ -407,6 +498,9 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
     fn process_alarms(&mut self, clk: u64) {
         self.via1_run_alarms(clk);
         self.via2_run_alarms(clk);
+        if let Some(p) = self.phantom.as_deref_mut() {
+            p.run_alarms(0, 0x10, clk);
+        }
     }
 
     /// drivecpu_rotate (drivecpu.c:423-433): advance the rotating GCR head to the
@@ -452,6 +546,12 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
 
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        if self.phantom.is_some() {
+            if let Some(v) = self.phantom_read(addr) {
+                *self.cpu_last_data = v;
+                return v;
+            }
+        }
         if self.speeder.fitted() {
             let clk = self.clk();
             let mut changed = false;
@@ -537,6 +637,9 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         // even for an unmapped address (drivemem.c:81-85), which is what makes the
         // next open-bus READ return it.
         *self.cpu_last_data = val;
+        if self.phantom.is_some() && self.phantom_write(addr, val) {
+            return;
+        }
         if self.speeder.fitted() {
             let clk = self.clk();
             let mut changed = false;
@@ -710,6 +813,8 @@ pub struct Drive1541 {
     exp_ram: [Option<Box<[u8; 0x2000]>>; 5],
     /// The speeder board fitted in a 1541 (drive_speeder.rs). See [`Self::set_speeder`].
     speeder: crate::drive_speeder::Speeder,
+    /// The Phantom board's VIA and RAM (phantom.rs), with that board fitted.
+    phantom: Option<Box<crate::phantom::PhantomBoard>>,
     /// D1 — power. Off: not clocked, not on the IEC bus. Default on.
     powered: bool,
     /// D2 — the drive's own reset input held low. Not clocked, not on the bus.
@@ -849,6 +954,7 @@ impl Drive1541 {
             parallel: crate::parallel::ParallelCable::default(),
             exp_ram: Default::default(),
             speeder: Default::default(),
+            phantom: None,
             powered: true,
             reset_held: false,
             stopped: false,
@@ -1642,6 +1748,21 @@ impl Drive1541 {
         let mechanics = self.rotation.mechanics.config;
         self.rotation = Rotation::new();
         self.rotation.mechanics.config = mechanics;
+        // The Phantom board through its reset: U10 all inputs, the counter held clear.
+        self.phantom_reset();
+    }
+
+    /// The Phantom's U10 and counter through the drive's reset (the RAM keeps its bytes).
+    fn phantom_reset(&mut self) {
+        match self.phantom.as_deref_mut() {
+            Some(p) => {
+                p.reset(self.core.clk);
+                let mut g = crate::phantom::PhantomGcr::default();
+                p.inputs(&self.via1, &mut g);
+                self.rotation.phantom = Some(g);
+            }
+            None => self.rotation.phantom = None,
+        }
     }
 
     /// Advance the drive's `stop_clk` target by `c64_cycles` of main-CPU time,
@@ -1908,6 +2029,7 @@ impl Drive1541 {
             parallel: &mut self.parallel,
             exp_ram: &mut self.exp_ram,
             speeder: &mut self.speeder,
+            phantom: self.phantom.as_deref_mut(),
         };
         // Run whole instructions while the drive clock is behind the stop target
         // (VICE drivecpu.c:393 — `while (*clk_ptr < stop_clk)`). Once `reset_pending`
@@ -1925,6 +2047,12 @@ impl Drive1541 {
             bus.via1_run_alarms(core.clk);
             bus.via2_run_alarms(core.clk);
             Self::refresh_irq_line(int, bus.via1_irq, bus.via2_irq, core.clk);
+            // The Phantom's U10 is the third IRQ source (phantom.rs).
+            if let Some(p) = bus.phantom.as_deref_mut() {
+                p.run_alarms(0, 0x10, core.clk);
+                let s = if p.irq.active { p.irq.stamp } else { core.clk };
+                int.set_irq(2, p.irq.active, s);
+            }
 
             // One whole drive instruction (or one interrupt/reset dispatch) on the
             // verbatim core. The rotate/byte-ready/SET_OVERFLOW hooks are woven into
@@ -2214,6 +2342,34 @@ impl Drive1541 {
         self.speeder.set_kind(kind);
         self.speeder.reset();
         self.rotation.frequency = 0;
+        let phantom = kind == crate::drive_speeder::SpeederKind::Phantom;
+        if phantom != self.phantom.is_some() {
+            self.phantom = phantom.then(|| Box::new(crate::phantom::PhantomBoard::new(self.core.clk)));
+            self.phantom_reset();
+        }
+        Ok(())
+    }
+
+    /// The Phantom board's state for a checkpoint (phantom.rs), with that board fitted.
+    pub fn phantom_bytes(&self) -> Option<Vec<u8>> {
+        let p = self.phantom.as_deref()?;
+        let g = self.rotation.phantom.unwrap_or_default();
+        Some(p.snapshot(&g, self.core.clk))
+    }
+
+    /// Put the Phantom board back from [`Self::phantom_bytes`]; `None` resets it.
+    pub fn restore_phantom_bytes(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        let clk = self.core.clk;
+        let Some(p) = self.phantom.as_deref_mut() else {
+            return Ok(());
+        };
+        let mut g = crate::phantom::PhantomGcr::default();
+        match bytes {
+            Some(b) => p.restore(b, &mut g, clk)?,
+            None => p.reset(clk),
+        }
+        p.inputs(&self.via1, &mut g);
+        self.rotation.phantom = Some(g);
         Ok(())
     }
 
@@ -2298,6 +2454,9 @@ impl Drive1541 {
     fn clear_ram_expansion_1541(&mut self) {
         for b in self.exp_ram.iter_mut().flatten() {
             b.fill(0);
+        }
+        if let Some(p) = self.phantom.as_deref_mut() {
+            p.ram.fill(0);
         }
     }
 
@@ -2420,6 +2579,13 @@ impl Drive1541 {
                     self.rotation.frequency = 0;
                 }
             }
+        }
+        // The Phantom's chips come and go with its kind; their state is the checkpoint's
+        // `phantom` bytes ([`Self::restore_phantom_bytes`]).
+        let phantom = self.speeder.kind == crate::drive_speeder::SpeederKind::Phantom;
+        if phantom != self.phantom.is_some() {
+            self.phantom = phantom.then(|| Box::new(crate::phantom::PhantomBoard::new(self.core.clk)));
+            self.phantom_reset();
         }
         if self.board() == Board::B1541 {
             self.rotation.mechanics = p.mechanics.unwrap_or_default();
@@ -2612,6 +2778,17 @@ impl Drive1541 {
         }
         if let Some(b) = &self.board_1571 {
             return b.peek(addr);
+        }
+        if let Some(p) = self.phantom.as_deref().filter(|p| p.enabled()) {
+            if addr & 0x8000 != 0 {
+                return self.speeder.rom_byte(&self.rom, (addr & 0x7fff) as usize);
+            }
+            if addr & 0xde00 == 0x1a00 {
+                return p.peek(addr);
+            }
+            if addr & 0xc000 == 0x4000 {
+                return if addr & 0x2000 != 0 { p.ram[(addr & 0x1fff) as usize] } else { self.cpu_last_data };
+            }
         }
         if let Some(v) = self.speeder.peek(&self.rom, addr) {
             return v;
@@ -3159,6 +3336,7 @@ mod tests {
                 parallel: &mut d.parallel,
                 exp_ram: &mut d.exp_ram,
                 speeder: &mut d.speeder,
+                phantom: d.phantom.as_deref_mut(),
             };
             bus.write(0x0010, 0xAB);
 
@@ -3213,6 +3391,7 @@ mod tests {
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
             speeder: &mut d.speeder,
+            phantom: d.phantom.as_deref_mut(),
         };
 
         // VIA1: write the DDRB latch through the base window, read it back through
@@ -3261,6 +3440,7 @@ mod tests {
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
             speeder: &mut d.speeder,
+            phantom: d.phantom.as_deref_mut(),
         };
         // The FIRST $1800 PB write fires store_prb (composed out 0xff != oldpb 0,
         // the power-on reset value) and folds the drive's own pull into the iecbus:
@@ -3317,6 +3497,7 @@ mod tests {
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
             speeder: &mut d.speeder,
+            phantom: d.phantom.as_deref_mut(),
         };
         assert_eq!(
             bus.read(0x1C0C),
@@ -3532,6 +3713,7 @@ mod tests {
             parallel: &mut d.parallel,
             exp_ram: &mut d.exp_ram,
             speeder: &mut d.speeder,
+            phantom: d.phantom.as_deref_mut(),
         };
         assert_eq!(bus.read(0xC010), 0xEA);
     }

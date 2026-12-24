@@ -272,6 +272,10 @@ stale_slot: Option<usize>,
     /// Optional drive mechanics (mechanics.rs): motor spin-up/down and stepper
     /// settle time. Not VICE state; off by default, and then never consulted.
     pub mechanics: crate::mechanics::Mechanics,
+
+    /// The Phantom drive board's GCR group counter (phantom.rs), fed by every bit the
+    /// read shifter takes. `None` without the board, and then never consulted.
+    pub phantom: Option<crate::phantom::PhantomGcr>,
 }
 
 /// Every sync mark of one half-track, and what the header scan starting at each answers.
@@ -370,6 +374,7 @@ impl Rotation {
             read_write_mode: true,
             byte_ready_active: BRA_BYTE_READY | BRA_MOTOR_ON,
             mechanics: Default::default(),
+            phantom: None,
             gcr_read: 0,
             byte_ready_edge: 0,
             byte_ready_level: 0,
@@ -908,6 +913,7 @@ impl Rotation {
                     if self.so_delay == 0 {
                         self.byte_ready_edge = 1;
                         self.byte_ready_level = 1;
+                        self.phantom_pulse();
                     }
                 }
 
@@ -937,6 +943,9 @@ impl Rotation {
                         self.last_read_data = ((self.last_read_data << 1) & 0x3fe)
                             | ((((self.uf4_counter + 0x1c) >> 4) & 0x01) as u32);
                         self.last_read_data &= 0x3ff;
+                        if self.phantom.is_some() {
+                            self.phantom_bit(self.last_read_data);
+                        }
 
                         self.write_flux = (self.last_write_data & 0x80) as i32;
                         self.last_write_data = (self.last_write_data << 1) & 0xff;
@@ -1003,6 +1012,7 @@ impl Rotation {
                     if self.so_delay == 0 {
                         self.byte_ready_edge = 1;
                         self.byte_ready_level = 1;
+                        self.phantom_pulse();
                     }
                 }
 
@@ -1024,6 +1034,9 @@ impl Rotation {
                         self.last_read_data = ((self.last_read_data << 1) & 0x3fe)
                             | ((((self.uf4_counter + 0x1c) >> 4) & 0x01) as u32);
                         self.last_read_data &= 0x3ff;
+                        if self.phantom.is_some() {
+                            self.phantom_bit(self.last_read_data);
+                        }
 
                         self.write_next_bit(self.last_write_data & 0x80);
 
@@ -1174,6 +1187,9 @@ impl Rotation {
                 // rotation.ts:811-814.
                 last_read_data <<= 1;
                 last_read_data |= byte & 0x80;
+                if self.phantom.is_some() {
+                    self.phantom_bit((last_read_data >> 7) & 0x3ff);
+                }
                 self.last_write_data = (self.last_write_data << 1) & 0xff;
 
                 // sync test on bits 7..16 — rotation.ts:817.
@@ -1187,6 +1203,7 @@ impl Rotation {
                         if (self.byte_ready_active & BRA_BYTE_READY) != 0 {
                             self.byte_ready_edge = 1;
                             self.byte_ready_level = 1;
+                            self.phantom_pulse();
                         }
                     }
                 } else {
@@ -1209,6 +1226,9 @@ impl Rotation {
                 if (self.last_read_data & 0xf) == 0 {
                     self.last_read_data |= 1;
                 }
+                if self.phantom.is_some() {
+                    self.phantom_bit(self.last_read_data);
+                }
                 // rotation.ts:847 (D47) — emit current bit BEFORE shift.
                 self.write_next_bit(self.last_write_data & 0x80);
                 self.last_write_data = (self.last_write_data << 1) & 0xff;
@@ -1219,11 +1239,32 @@ impl Rotation {
                     if (self.byte_ready_active & BRA_BYTE_READY) != 0 {
                         self.byte_ready_edge = 1;
                         self.byte_ready_level = 1;
+                        self.phantom_pulse();
                     }
                 }
             }
             // rotation.ts:862 — force the GCR engine for all future rotations.
             self.complicated_image_loaded = 1;
+        }
+    }
+
+    /// The Phantom's counter takes a bit (`rb`, the read shifter's 10 bits); its carry
+    /// pulls the 6502's SO as the 1541's byte-ready does.
+    #[inline]
+    fn phantom_bit(&mut self, rb: u32) {
+        let sync_now = self.read_write_mode && self.attach_clk == 0 && rb == 0x3ff;
+        if let Some(p) = self.phantom.as_mut() {
+            if p.bit(rb, sync_now) {
+                self.byte_ready_edge = 1;
+            }
+        }
+    }
+
+    /// The 1541's byte-ready SO pulses the Phantom's PB6 too.
+    #[inline]
+    fn phantom_pulse(&mut self) {
+        if let Some(p) = self.phantom.as_mut() {
+            p.pulses += 1;
         }
     }
 
@@ -2034,7 +2075,7 @@ mod tests {
             let bits = (r.gcr_current_track_size as i64) * 8;
             let mut clk = 0u64;
             // Bits passing the head in each 10 ms from `clk` on, for `n` windows.
-            let mut windows = |r: &mut Rotation, clk: &mut u64, n: usize| -> Vec<i64> {
+            let windows = |r: &mut Rotation, clk: &mut u64, n: usize| -> Vec<i64> {
                 (0..n)
                     .map(|_| {
                         let mut moved = 0;

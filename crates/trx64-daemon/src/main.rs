@@ -6813,7 +6813,7 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             p["unit"] = json!(unit);
             ("session/drive_mechanics", p, format!("DRIVE {unit} MECHANICS"))
         }
-        // Fork, P6 — `driveboard [unit] [none|profdos-r3r4|diskdemon] [<board ROM>|default]`.
+        // Fork, P6 — `driveboard [unit] [none|profdos-r3r4|diskdemon|phantom] [<board ROM>|default]`.
         "driveboard" | "board" => {
             // `arg` is what follows the verb: its first token is the unit or the board.
             let mut toks = arg.split_whitespace().peekable();

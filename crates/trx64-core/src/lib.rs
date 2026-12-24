@@ -64,6 +64,7 @@ pub mod pot;
 pub mod parallel;
 pub mod drive_speeder;
 pub mod mechanics;
+pub mod phantom;
 pub mod speeder_preset;
 pub mod fastloader;
 pub mod native_snapshot;

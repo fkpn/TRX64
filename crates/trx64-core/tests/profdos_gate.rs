@@ -12,6 +12,11 @@
 //!   Demon with its 32 KiB ROM in TRX64_PROFDOS_ROM)
 //!   cargo test --release -p trx64-core --test profdos_gate -- --nocapture
 //!
+//! The Phantom (phantom.rs): its KERNAL and 32 KiB EPROM, the cable, no drive RAM (the
+//! board has its own):
+//!
+//!   TRX64_PHANTOM_KERNAL=<8 KiB KERNAL> TRX64_PHANTOM_ROM=<32 KiB EPROM>
+//!
 //! Without them the tests print `[skip]` and pass.
 
 use std::path::{Path, PathBuf};
@@ -278,4 +283,113 @@ fn the_cartridge_rom_without_the_cartridge_via_does_not_load() {
     let (m, took, _) = load_via(&dir, &roms, true, false, 20_000_000);
     let ok = took.is_some() && payload().iter().enumerate().all(|(i, b)| m.read_full(LOAD_ADDR + i as u16) == *b);
     assert!(!ok, "the bytes cannot arrive without the cartridge's VIA");
+}
+
+// ── The Phantom ──────────────────────────────────────────────────────────────────────────
+
+fn phantom() -> Option<(Vec<u8>, Vec<u8>)> {
+    let k = std::env::var_os("TRX64_PHANTOM_KERNAL")?;
+    let r = std::env::var_os("TRX64_PHANTOM_ROM")?;
+    Some((std::fs::read(k).ok()?, std::fs::read(r).ok()?))
+}
+
+/// A machine with the Phantom KERNAL, the cable and (`board`) the Phantom board, booted,
+/// the disk in and the loader ready to run.
+fn phantom_machine(dir: &Path, roms: &(Vec<u8>, Vec<u8>), board: bool) -> Machine {
+    let mut m = Machine::new();
+    m.boot_from_dir(dir).expect("boot ROMs");
+    m.set_kernal_bytes(&roms.0).expect("an 8 KiB KERNAL");
+    m.cold_reset();
+    m.drive8.set_parallel_cable(ParallelCableKind::Standard);
+    if board {
+        m.drive8.set_speeder(SpeederKind::Phantom).expect("a 1541 takes the board");
+        m.drive8.set_speeder_rom(Some(roms.1.clone())).expect("a 32 KiB EPROM");
+    }
+    m.drive8.power_on_reset();
+    m.drive8.attach_disk(DiskImage { kind: DiskKind::D64, bytes: d64(), backing_path: None, read_only: false });
+    m
+}
+
+fn start_load(m: &mut Machine) {
+    run(m, 4_000_000);
+    m.poke(0xC040, b"TESTFILE");
+    m.poke(DONE, &[0]);
+    m.poke(0xC000, &loader());
+    m.c64_core.reg_pc = 0xC000;
+}
+
+/// Run until the loader is done or `limit` C64 cycles pass; the cycles it took.
+fn finish(m: &mut Machine, limit: u64) -> Option<u64> {
+    let start = m.clk;
+    while m.clk - start < limit {
+        run(m, 20_000);
+        if m.read_full(DONE) != 0 {
+            return Some(m.clk - start);
+        }
+    }
+    None
+}
+
+#[test]
+fn the_phantom_loads_with_its_board_and_the_cable() {
+    let Some(dir) = rom_dir() else { return };
+    let Some(roms) = phantom() else {
+        eprintln!("[skip] profdos_gate: set TRX64_PHANTOM_KERNAL and TRX64_PHANTOM_ROM");
+        return;
+    };
+    let mut m = phantom_machine(&dir, &roms, true);
+    start_load(&mut m);
+    let took = finish(&mut m, 60_000_000).expect("the Phantom load finishes");
+    assert_loaded(&m);
+    let secs = took as f64 / 985_248.0;
+    let rate = (BLOCKS * 254) as f64 / secs;
+    eprintln!("{BLOCKS} blocks with the Phantom: {secs:.2} s, {rate:.0} B/s");
+    assert!(rate > 5_000.0, "a fast load (got {rate:.0} B/s)");
+}
+
+#[test]
+fn the_phantom_kernal_without_the_board_does_not_load() {
+    let Some(dir) = rom_dir() else { return };
+    let Some(roms) = phantom() else {
+        eprintln!("[skip] profdos_gate: set TRX64_PHANTOM_KERNAL and TRX64_PHANTOM_ROM");
+        return;
+    };
+    let mut m = phantom_machine(&dir, &roms, false);
+    start_load(&mut m);
+    let took = finish(&mut m, 20_000_000);
+    let ok = took.is_some() && payload().iter().enumerate().all(|(i, b)| m.read_full(LOAD_ADDR + i as u16) == *b);
+    assert!(!ok, "the stock drive cannot serve the Phantom KERNAL's fast load");
+}
+
+/// A checkpoint in the middle of a Phantom load restores the board (RAM, VIA, counter, the
+/// counter's inputs): the restored machine finishes the load with every byte right.
+///
+/// Not cycle for cycle: a restored disk comes back a few bits off where it was (seen with
+/// a stock drive too, before the Phantom), so the restored load can lose a revolution.
+#[test]
+fn a_phantom_load_rides_a_checkpoint() {
+    use trx64_core::c64re_snapshot::{capture_runtime_checkpoint, restore_runtime_checkpoint};
+    let Some(dir) = rom_dir() else { return };
+    let Some(roms) = phantom() else {
+        eprintln!("[skip] profdos_gate: set TRX64_PHANTOM_KERNAL and TRX64_PHANTOM_ROM");
+        return;
+    };
+    let mut a = phantom_machine(&dir, &roms, true);
+    start_load(&mut a);
+    run(&mut a, 1_000_000); // well into the transfer
+    assert_eq!(a.read_full(DONE), 0, "still loading");
+    let blob = trx64_core::drive_snapshot::capture_drive1541(&mut a.drive8.clone());
+    let cp = capture_runtime_checkpoint(&a, "", "", Some(&blob), None, None, None);
+    assert!(cp.get("drivePhantom").is_some_and(|v| !v.is_null()), "the board's state is in the checkpoint");
+
+    let mut b = phantom_machine(&dir, &roms, true);
+    restore_runtime_checkpoint(&mut b, &cp).expect("restore");
+    assert_eq!(b.drive8.speeder(), SpeederKind::Phantom);
+    let g = |m: &Machine| m.drive8.rotation.phantom.map(|g| (g.load, g.clear, g.strobe_enable, g.wps_override));
+    assert_eq!(g(&a), g(&b), "the counter's inputs come back");
+    let ta = finish(&mut a, 60_000_000).expect("the original finishes");
+    let tb = finish(&mut b, 60_000_000).expect("the restored machine finishes");
+    assert_loaded(&b);
+    eprintln!("after the checkpoint: original {ta} cycles, restored {tb}");
+    assert!(tb < ta + 985_248, "the restored load runs at the board's speed");
 }

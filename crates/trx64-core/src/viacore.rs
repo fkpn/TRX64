@@ -1453,6 +1453,26 @@ pub fn viacore_set_cb1(ctx: &mut ViaContext, backend: &mut dyn ViaBackend, data:
     }
 }
 
+/// Fork (not VICE, which leaves PB6 unconnected): `n` falling pulses on PB6. With ACR
+/// bit 5 set (T2 counts PB6), timer 2 counts down by one per pulse and raises its flag
+/// when it reaches zero, once until T2's high byte is written again (6522 pulse
+/// counting; Denise `Via::pb6Pulse`). Used by the Phantom drive board (phantom.rs).
+pub fn viacore_pb6_pulses(ctx: &mut ViaContext, backend: &mut dyn ViaBackend, n: u32) {
+    if n == 0 || ctx.via[VIA_ACR] & VIA_ACR_T2_COUNTPB6 == 0 {
+        return;
+    }
+    let t2 = ((ctx.t2ch as u32) << 8) | ctx.t2cl as u32;
+    let reaches_zero = if t2 == 0 { n >= 0x10000 } else { n >= t2 };
+    let left = t2.wrapping_sub(n) & 0xffff;
+    ctx.t2cl = (left & 0xff) as u8;
+    ctx.t2ch = (left >> 8) as u8;
+    if reaches_zero && ctx.t2_irq_allowed {
+        ctx.t2_irq_allowed = false;
+        ctx.ifr |= VIA_IM_T2;
+        update_myviairq(ctx, backend);
+    }
+}
+
 // PORT OF: viacore.ts:1022-1034 (viacore_set_cb2)
 pub fn viacore_set_cb2(ctx: &mut ViaContext, backend: &mut dyn ViaBackend, data: u32) {
     let data_bool = data != 0;
@@ -2331,6 +2351,8 @@ impl<'a> ViaBackend for Via2dBackend<'a> {
         } else {
             0
         };
+        // Fork, P6 — the Phantom board's U10 CA2 low pulls the sense line low (phantom.rs).
+        let wps = if self.drive.phantom.is_some_and(|p| p.wps_override) { 0 } else { wps };
         let ddrb = ctx.via[VIA_DDRB];
         let prb = ctx.via[VIA_PRB];
         let byte = (((sync | wps | 0x6f) & !ddrb) | (prb & ddrb)) & 0xff;

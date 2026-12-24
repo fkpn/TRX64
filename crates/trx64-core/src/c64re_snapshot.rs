@@ -1771,6 +1771,10 @@ pub fn capture_runtime_checkpoint_with(
     if let Some(b) = m.drive8.ram_expansion_bytes() {
         tree["driveRamExpansion"] = ta_u8(&b);
     }
+    // Fork, P6 — the Phantom board's RAM, VIA and GCR counter. Only with the board fitted.
+    if let Some(b) = m.drive8.phantom_bytes() {
+        tree["drivePhantom"] = ta_u8(&b);
+    }
     // Fork, P6 — a fast-loader cartridge's VIA (its ROM is the host's, like every ROM).
     // Only written with one in, so a checkpoint without it is the one it was.
     if let Some(f) = &m.fastloader {
@@ -2098,6 +2102,9 @@ fn drive_b_node(m: &Machine) -> Option<serde_json::Value> {
         if let Some(x) = b.ram_expansion_bytes() {
             node["ramExpansion"] = ta_u8(&x);
         }
+        if let Some(x) = b.phantom_bytes() {
+            node["phantom"] = ta_u8(&x);
+        }
         node
     })
 }
@@ -2144,6 +2151,7 @@ fn restore_drive_b(m: &mut Machine, node: Option<&serde_json::Value>) -> Result<
     };
     b.restore_part(&part)?;
     b.restore_ram_expansion_bytes(node.get("ramExpansion").and_then(ta_u8_decode).as_deref())?;
+    b.restore_phantom_bytes(node.get("phantom").and_then(ta_u8_decode).as_deref())?;
     // The ROM is not in a checkpoint (Spec 870 §9): the host gives it. A B that the
     // restore switches on had no power here, so the ROM it was given has not come into
     // force yet — the restore is its power-on for that purpose.
@@ -2396,6 +2404,7 @@ pub fn restore_runtime_checkpoint(
     };
     m.drive8.restore_part(&part)?;
     m.drive8.restore_ram_expansion_bytes(cp.get("driveRamExpansion").and_then(ta_u8_decode).as_deref())?;
+    m.drive8.restore_phantom_bytes(cp.get("drivePhantom").and_then(ta_u8_decode).as_deref())?;
     // Fork, P6 — the fast-loader cartridge's VIA. The cartridge itself (and its ROM) is
     // the host's: a node for the cartridge in the port restores its VIA, no node resets it,
     // and a node without a cartridge in has nothing to go into.
