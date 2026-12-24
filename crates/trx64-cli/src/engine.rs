@@ -829,6 +829,11 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /rom drive [unit] <file|default>        your own drive DOS (Denise's 1541 slot)
   /speeder, /fastloader and /rom power-cycle the C64. All stay set across power cycles.
 
+  Drive mechanics (off by default, as in VICE; Denise's \"Emulate mechanics\"):
+  /mechanics [unit] on|off [accel N] [decel N] [stepper MS]
+                                          motor spin-up/down and stepper settle time;
+                                          Denise's defaults: accel 704, decel 256, 9.0 ms
+
   !-commands (the filesystem — the monitor file shell, re-prefixed):
   !pwd  !cd <dir>  !ls|!dir [dir]  !mkdir <dir>  !rmdir <dir>
   !load \"<f>\" [addr]  !save \"<f>\" <a1> <a2>  !bload \"<f>\" <addr>  !bsave \"<f>\" <a1> <a2>

@@ -2168,6 +2168,15 @@ impl<'a> ViaBackend for Via2dBackend<'a> {
         }
         self.drive.led_last_change_clk = clk;
 
+        // Drive mechanics (mechanics.rs, not VICE): with the motor on, a port write
+        // lands a step still settling before the new phase is looked at (Denise
+        // `via2 writePort`).
+        if byte & 0x4 != 0 {
+            if let Some((step, _)) = self.drive.mechanics.pending_step.take() {
+                self.drive.move_head(step);
+            }
+        }
+
         // via2d.c:219-249 — stepper formula from current_half_track.
         let track_number = self.drive.current_half_track.wrapping_sub(2);
         let new_stepper_position = (byte & 3) as i32;
@@ -2182,7 +2191,13 @@ impl<'a> ViaBackend for Via2dBackend<'a> {
             // via2d.c:307 — (step_count==1)||(step_count==-1) gate at this FIRST
             // call site only.
             if step_count == 1 || step_count == -1 {
-                self.drive.move_head(step_count);
+                let settle = self.drive.mechanics.stepper_cycles(self.drive.frequency);
+                if settle != 0 {
+                    // Drive mechanics: the head lands once the stepper settles.
+                    self.drive.mechanics.pending_step = Some((step_count, clk + settle));
+                } else {
+                    self.drive.move_head(step_count);
+                }
             }
         }
 
@@ -2204,8 +2219,16 @@ impl<'a> ViaBackend for Via2dBackend<'a> {
             };
             let bra = self.drive.byte_ready_active;
             self.drive.byte_ready_active = (bra & !BRA_MOTOR_ON) | (byte & BRA_MOTOR_ON);
+            // Drive mechanics: a disk still spinning down keeps its place when the
+            // motor comes back on; the new edge starts the next ramp.
+            let spinning = self.drive.mechanics.ramp.is_some();
+            if self.drive.mechanics.config.enabled {
+                self.drive.mechanics.motor_edge((byte & BRA_MOTOR_ON) != 0);
+            }
             if (byte & BRA_MOTOR_ON) != 0 {
-                self.drive.begins(clk);
+                if !spinning {
+                    self.drive.begins(clk);
+                }
             } else {
                 if self.drive.byte_ready_edge != 0 {
                     // drive_cpu_set_overflow(dc)

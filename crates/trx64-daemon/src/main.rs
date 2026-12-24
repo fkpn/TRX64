@@ -6787,6 +6787,32 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_ram", p, format!("DRIVE {unit} RAM EXPANSION"))
         }
+        // Fork — `mechanics [unit] [on|off] [accel N] [decel N] [stepper MS]`: drive mechanics
+        // (motor spin-up/down, stepper settle time; Denise's "Emulate mechanics").
+        "mechanics" | "mech" => {
+            let mut p = json!({});
+            let mut unit = 8u64;
+            let mut toks = rest.iter().map(|t| t.to_ascii_lowercase()).peekable();
+            while let Some(t) = toks.next() {
+                let t = t.as_str();
+                let mut num = |key: &str| toks.next().map(|v| p[key] = json!(v));
+                match t {
+                    "on" | "off" => p["enabled"] = json!(t == "on"),
+                    "accel" | "acceleration" => { num("acceleration"); }
+                    "decel" | "deceleration" => { num("deceleration"); }
+                    "stepper" | "step" => { num("stepperMs"); }
+                    _ => {
+                        if let Ok(u) = t.trim_start_matches("drive").parse::<u64>() {
+                            unit = u;
+                        } else {
+                            p["bad"] = json!(t);
+                        }
+                    }
+                }
+            }
+            p["unit"] = json!(unit);
+            ("session/drive_mechanics", p, format!("DRIVE {unit} MECHANICS"))
+        }
         // Fork, P6 — `driveboard [unit] [none|profdos-r3r4|diskdemon] [<board ROM>|default]`.
         "driveboard" | "board" => {
             // `arg` is what follows the verb: its first token is the unit or the board.
@@ -8245,6 +8271,81 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "unit": unit,
                 "banks": trx64_core::drive::ram_expansion_name(d.ram_expansion()),
                 "board": d.board().name(),
+            }))
+        }
+
+        // Fork — drive mechanics at `unit` (trx64_core::mechanics, Denise's "Emulate
+        // mechanics"): `enabled`, `acceleration` (0-65535, Denise 704), `deceleration`
+        // (Denise 256), `stepperMs` (stepper settle time, Denise 9.0). Without any: a report.
+        // Live, and kept across power cycles. Only a 1541 has them.
+        "session/drive_mechanics" => {
+            let unit = match unit_param(&req.params) {
+                Ok(u) => u,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_mechanics: {e}")),
+            };
+            if let Some(b) = req.params.get("bad").and_then(|v| v.as_str()) {
+                return Response::err(id, -32602, format!(
+                    "session/drive_mechanics: '{b}': expected on|off, accel N, decel N, stepper MS"
+                ));
+            }
+            let mut st = state.lock().unwrap();
+            let pos = match drive_position(&st, unit) {
+                Ok(p) => p,
+                Err(e) => return Response::err(id, -32602, format!("session/drive_mechanics: {e}")),
+            };
+            let mut cfg = st.session.machine.drive(pos).mechanics();
+            let changed = ["enabled", "acceleration", "deceleration", "stepperMs"]
+                .iter()
+                .any(|k| req.params.get(*k).is_some());
+            if let Some(v) = req.params.get("enabled") {
+                match v.as_bool() {
+                    Some(b) => cfg.enabled = b,
+                    None => return Response::err(id, -32602, "session/drive_mechanics: enabled is true or false"),
+                }
+            }
+            let num = |k: &str| -> Result<Option<f64>, String> {
+                match req.params.get(k) {
+                    None => Ok(None),
+                    Some(v) => v
+                        .as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        .filter(|x: &f64| x.is_finite() && *x >= 0.0)
+                        .map(Some)
+                        .ok_or_else(|| format!("session/drive_mechanics: {k} is a number, 0 or more")),
+                }
+            };
+            let parsed = (|| -> Result<(), String> {
+                if let Some(a) = num("acceleration")? {
+                    cfg.acceleration = (a as u64).min(65535) as u16;
+                }
+                if let Some(d) = num("deceleration")? {
+                    cfg.deceleration = (d as u64).min(65535) as u16;
+                }
+                if let Some(ms) = num("stepperMs")? {
+                    if ms > 100.0 {
+                        return Err("session/drive_mechanics: stepperMs is 0-100".into());
+                    }
+                    cfg.stepper_us = (ms * 1000.0).round() as u32;
+                }
+                Ok(())
+            })();
+            if let Err(e) = parsed {
+                return Response::err(id, -32602, e);
+            }
+            if changed {
+                if let Err(e) = st.session.machine.drive_mut(pos).set_mechanics(cfg) {
+                    return Response::err(id, -32602, format!("session/drive_mechanics: {e}"));
+                }
+                let slot = if pos == DrivePosition::A { 0 } else { 1 };
+                st.session.mechanics_held[slot] = cfg;
+            }
+            let cfg = st.session.machine.drive(pos).mechanics();
+            Response::ok(id, json!({
+                "unit": unit,
+                "mechanics": if cfg.enabled { "on" } else { "off" },
+                "acceleration": cfg.acceleration,
+                "deceleration": cfg.deceleration,
+                "stepperMs": cfg.stepper_us as f64 / 1000.0,
             }))
         }
 
@@ -20443,6 +20544,36 @@ expanded = "pd/expanded.rom"
             assert_eq!(r[k], v, "{k}: {r}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fork — drive mechanics: the verb and the RPC set them, a report changes nothing,
+    /// they survive the C64's power cycle, and nonsense is refused.
+    #[test]
+    fn drive_mechanics_are_set_kept_and_checked() {
+        let st = make_state();
+        call(&st, "session/power", json!({ "op": "on" }));
+        let r = call(&st, "session/drive_mechanics", json!({ "unit": 8 }));
+        assert_eq!(r["mechanics"], "off", "{r}");
+        assert_eq!(r["acceleration"], 704);
+        assert_eq!(r["stepperMs"], 9.0);
+
+        let out = call(&st, "monitor/exec", json!({ "command": "mechanics 8 on accel 600 stepper 12.5" }));
+        let out = out["output"].as_str().unwrap_or_default().to_string();
+        assert!(out.contains("on") && out.contains("600"), "{out}");
+        let cfg = st.lock().unwrap().session.machine.drive8.mechanics();
+        assert!(cfg.enabled);
+        assert_eq!((cfg.acceleration, cfg.deceleration, cfg.stepper_us), (600, 256, 12_500));
+
+        call(&st, "session/power", json!({ "op": "off" }));
+        call(&st, "session/power", json!({ "op": "on" }));
+        assert_eq!(st.lock().unwrap().session.machine.drive8.mechanics(), cfg, "kept across a power cycle");
+
+        let e = call_err(&st, "session/drive_mechanics", json!({ "unit": 8, "stepperMs": 500 }));
+        assert!(e.message.contains("0-100"), "{}", e.message);
+        let e = call_err(&st, "session/drive_mechanics", json!({ "unit": 8, "bad": "warp" }));
+        assert!(e.message.contains("on|off"), "{}", e.message);
+        let r = call(&st, "session/drive_mechanics", json!({ "unit": 8, "enabled": false }));
+        assert_eq!(r["mechanics"], "off");
     }
 
     #[test]

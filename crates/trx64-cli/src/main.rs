@@ -73,6 +73,11 @@ struct Cli {
     #[arg(long, value_name = "BANKS")]
     drive_ram: Option<String>,
 
+    /// Emulate drive 8's mechanics: motor spin-up/down and stepper settle time, as Denise's
+    /// "Emulate mechanics" (fork). Live: `/mechanics 8 on|off [accel N] [decel N] [stepper MS]`.
+    #[arg(long, default_value_t = false)]
+    drive_mechanics: bool,
+
     /// Set up a speeder in drive 8 from the ROM directory's speeders.toml (fork, P6):
     /// the cable, drive RAM, board, ROMs and cartridge it names, e.g. `profdos-r4`.
     /// Live: `/speeder [8] <preset>|none|list`.
@@ -643,6 +648,12 @@ fn main() {
     if let Some(banks) = &cli.drive_ram {
         if let Err(e) = engine.rpc("session/drive_ram", serde_json::json!({ "unit": 8, "banks": banks })) {
             eprintln!("--drive-ram: {e}");
+            std::process::exit(2);
+        }
+    }
+    if cli.drive_mechanics {
+        if let Err(e) = engine.rpc("session/drive_mechanics", serde_json::json!({ "unit": 8, "enabled": true })) {
+            eprintln!("--drive-mechanics: {e}");
             std::process::exit(2);
         }
     }

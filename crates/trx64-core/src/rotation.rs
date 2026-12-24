@@ -268,6 +268,10 @@ stale_slot: Option<usize>,
     /// leads to; keys [`Rotation::sector_under_head_cached`]. Not VICE state, never
     /// snapshotted.
     sector_cache: SectorCache,
+
+    /// Optional drive mechanics (mechanics.rs): motor spin-up/down and stepper
+    /// settle time. Not VICE state; off by default, and then never consulted.
+    pub mechanics: crate::mechanics::Mechanics,
 }
 
 /// Every sync mark of one half-track, and what the header scan starting at each answers.
@@ -365,6 +369,7 @@ impl Rotation {
             gcr_write_value: 0,
             read_write_mode: true,
             byte_ready_active: BRA_BYTE_READY | BRA_MOTOR_ON,
+            mechanics: Default::default(),
             gcr_read: 0,
             byte_ready_edge: 0,
             byte_ready_level: 0,
@@ -1224,13 +1229,71 @@ impl Rotation {
 
     /// PORT OF: rotation.ts:871-890 (rotation.c:1106-1125 rotation_rotate_disk).
     pub fn rotate_disk(&mut self, clk: u64) {
+        if self.mechanics.config.enabled {
+            self.rotate_disk_mechanics(clk);
+            return;
+        }
         if (self.byte_ready_active & BRA_MOTOR_ON) == 0 {
             self.req_ref_cycles = 0;
             return;
         }
 
         self.rotation_do_wobble(clk);
+        self.rotate_dispatch(clk);
+    }
 
+    /// `rotate_disk` with drive mechanics on (mechanics.rs, not VICE): a step
+    /// that has settled lands first, at its own clock, and the platter turns at
+    /// the speed the motor ramp gives it, still turning while it spins down.
+    fn rotate_disk_mechanics(&mut self, clk: u64) {
+        if let Some((step, due)) = self.mechanics.pending_step {
+            if due <= clk {
+                self.rotate_mechanics_to(due);
+                self.mechanics.pending_step = None;
+                self.move_head(step);
+            }
+        }
+        self.rotate_mechanics_to(clk);
+    }
+
+    fn rotate_mechanics_to(&mut self, clk: u64) {
+        let motor = (self.byte_ready_active & BRA_MOTOR_ON) != 0;
+        if !motor && self.mechanics.ramp.is_none() {
+            self.req_ref_cycles = 0;
+            return;
+        }
+        if clk <= self.rotation_last_clk {
+            return;
+        }
+        self.rotation_do_wobble(clk);
+        let cfg = self.mechanics.config;
+        let per_cycle: u64 = if self.frequency != 0 { 1 } else { 2 };
+        while let Some(mut r) = self.mechanics.ramp {
+            if r.done(&cfg) {
+                self.mechanics.ramp = None;
+                break;
+            }
+            if clk <= self.rotation_last_clk {
+                return;
+            }
+            let start = self.rotation_last_clk;
+            let end = clk.min(start + r.to_next_step().div_ceil(per_cycle));
+            // rpm 30 (0.1%) is as slow as the curve goes before it stops, and
+            // keeps the simple path's u32 accumulator in range.
+            let full = self.rpm;
+            self.rpm = ((full as f64 * r.factor(&cfg)) as u64).max(30);
+            self.rotate_dispatch(end);
+            self.rpm = full;
+            r.elapsed += (end - start) * per_cycle;
+            self.mechanics.ramp = Some(r);
+        }
+        if motor && clk > self.rotation_last_clk {
+            self.rotate_dispatch(clk);
+        }
+    }
+
+    /// The image-kind dispatch of `rotate_disk` (rotation.c:1115-1124).
+    fn rotate_dispatch(&mut self, clk: u64) {
         if self.complicated_image_loaded != 0 {
             if self.p64_image_loaded != 0 {
                 // P64 is out of scope for the port: stub, never silent.
@@ -1951,6 +2014,66 @@ mod tests {
             let half = mk(1, g64);
             assert!(full > 1000, "the head moved (circuit={g64}): {full}");
             assert!((full - 2 * half).abs() <= 16, "circuit={g64}: 1 MHz moved {full} bits, 2 MHz {half}");
+        }
+    }
+
+    /// Drive mechanics (mechanics.rs): with them on, the platter spins up over about
+    /// 180 ms after the motor bit goes on and keeps turning, slower and slower, for about
+    /// half a second after it goes off; a step lands when the stepper has settled. Both
+    /// engines. Off, the platter is at full speed at once and stops at once.
+    #[test]
+    fn with_mechanics_the_platter_ramps_and_the_head_settles() {
+        let d64 = synthetic_d64();
+        for g64 in [false, true] {
+            let mut r = Rotation::new();
+            let img = GcrImage::from_d64(&d64);
+            r.attach_with_writeback(img, 0, Some((d64.clone(), if g64 { WritebackKind::G64 } else { WritebackKind::D64 }, false)));
+            r.attach_clk = 0;
+            r.complicated_image_loaded = g64 as i32;
+            r.mechanics.set_config(crate::mechanics::MechanicsConfig { enabled: true, ..Default::default() });
+            let bits = (r.gcr_current_track_size as i64) * 8;
+            let mut clk = 0u64;
+            // Bits passing the head in each 10 ms from `clk` on, for `n` windows.
+            let mut windows = |r: &mut Rotation, clk: &mut u64, n: usize| -> Vec<i64> {
+                (0..n)
+                    .map(|_| {
+                        let mut moved = 0;
+                        for _ in 0..10 {
+                            let before = r.gcr_head_offset as i64;
+                            *clk += 1000;
+                            r.rotate_disk(*clk);
+                            moved += (r.gcr_head_offset as i64 - before).rem_euclid(bits);
+                        }
+                        moved
+                    })
+                    .collect()
+            };
+            // Motor on from rest.
+            r.byte_ready_active |= BRA_MOTOR_ON;
+            r.mechanics.motor_edge(true);
+            r.begins(clk);
+            let up = windows(&mut r, &mut clk, 30);
+            let full = up[29];
+            assert!(full > 2400, "circuit={g64}: full speed on track 18 moves 2500 bits per 10 ms: {full}");
+            assert!(up[0] < full / 3, "circuit={g64}: the first 10 ms crawl: {up:?}");
+            assert!(up[5] < up[15], "circuit={g64}: speeding up: {up:?}");
+            assert!(up[20] * 100 >= full * 99, "circuit={g64}: full speed by 200 ms: {up:?}");
+            assert_eq!(r.mechanics.ramp, None, "circuit={g64}: the ramp is over");
+            // Motor off: it coasts down.
+            r.byte_ready_active &= !BRA_MOTOR_ON;
+            r.mechanics.motor_edge(false);
+            let down = windows(&mut r, &mut clk, 60);
+            assert!(down[0] > full / 2, "circuit={g64}: still turning: {down:?}");
+            assert!(down[10] < down[0] && down[30] < down[10], "circuit={g64}: slowing: {down:?}");
+            assert_eq!(down[55], 0, "circuit={g64}: stopped after half a second: {down:?}");
+            // A step lands 9 ms after it is written.
+            let ht = r.current_half_track;
+            r.mechanics.pending_step = Some((1, clk + 9000));
+            r.rotate_disk(clk + 8999);
+            assert_eq!(r.current_half_track, ht);
+            r.rotate_disk(clk + 9000);
+            assert_eq!(r.current_half_track, ht + 1);
+            assert_eq!(r.mechanics.pending_step, None);
         }
     }
 

@@ -1638,7 +1638,10 @@ impl Drive1541 {
         // empty. A caller that keeps the medium across the reset re-attaches it (the
         // drive's own `reset` / `set_power` do; `Machine::boot_from_dir` has none yet).
         self.disk = None;
+        // The drive mechanics settings are the drive's build, not its state: they stay.
+        let mechanics = self.rotation.mechanics.config;
         self.rotation = Rotation::new();
+        self.rotation.mechanics.config = mechanics;
     }
 
     /// Advance the drive's `stop_clk` target by `c64_cycles` of main-CPU time,
@@ -2219,6 +2222,34 @@ impl Drive1541 {
         self.speeder.set_rom(rom)
     }
 
+    // ── drive mechanics (mechanics.rs) ──────────────────────────────────────────
+
+    /// The drive mechanics settings (motor ramp, stepper settle time).
+    pub fn mechanics(&self) -> crate::mechanics::MechanicsConfig {
+        self.rotation.mechanics.config
+    }
+
+    /// Turn drive mechanics on or off, or change their settings. Only a 1541 has them.
+    /// Turning them off lands a step still settling and puts the disk at full speed
+    /// or at rest, whichever the motor bit says.
+    pub fn set_mechanics(&mut self, config: crate::mechanics::MechanicsConfig) -> Result<(), String> {
+        if config.enabled && self.board() != Board::B1541 {
+            return Err(format!("drive mechanics are modelled for a 1541, not a {}", self.board().name()));
+        }
+        let clk = self.core.clk;
+        self.rotation.rotate_disk(clk);
+        if !config.enabled {
+            if let Some((step, _)) = self.rotation.mechanics.pending_step.take() {
+                self.rotation.move_head(step);
+            }
+            if self.rotation.mechanics.ramp.is_some() {
+                self.rotation.begins(clk);
+            }
+        }
+        self.rotation.mechanics.set_config(config);
+        Ok(())
+    }
+
     // ── the drive RAM expansion ─────────────────────────────────────────────────
 
     /// The enabled RAM expansion banks as a mask: bit 0 `$2000`, bit 1 `$4000`, bit 2 `$6000`,
@@ -2333,6 +2364,8 @@ impl Drive1541 {
                 kind: self.speeder.kind,
                 state: self.speeder.state(self.core.clk),
             }),
+            mechanics: (self.rotation.mechanics != Default::default())
+                .then_some(self.rotation.mechanics),
         }
     }
 
@@ -2387,6 +2420,9 @@ impl Drive1541 {
                     self.rotation.frequency = 0;
                 }
             }
+        }
+        if self.board() == Board::B1541 {
+            self.rotation.mechanics = p.mechanics.unwrap_or_default();
         }
         Ok(())
     }
@@ -2723,6 +2759,10 @@ pub struct DrivePart {
     /// The speeder board and its registers (drive_speeder.rs). Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speeder: Option<crate::drive_speeder::SpeederPart>,
+    /// Drive mechanics settings and the ramp or step under way (mechanics.rs). Absent:
+    /// off, nothing under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanics: Option<crate::mechanics::Mechanics>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -2752,6 +2792,7 @@ impl Default for DrivePart {
             parallel_cable: false,
             ram_expansion: 0,
             speeder: None,
+            mechanics: None,
         }
     }
 }
