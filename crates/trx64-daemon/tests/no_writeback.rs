@@ -82,7 +82,7 @@ const PATH_DOORS: &[(&str, &str, Class)] = &[
     ("dispatch_request::session/load_prg", "resolve:resolve_fs_path_with_state", ReadOnce),
     // Fork, P4 — a ROM image the user chose: read once into the session, never written.
     ("dispatch_request::session/rom", "param:path", ReadOnce),
-    ("dispatch_request::session/drive_speeder", "param:rom", ReadOnce),
+    ("dispatch_request::session/drive_board", "param:rom", ReadOnce),
     ("dispatch_request::session/fastloader", "param:rom", ReadOnce),
     ("dispatch_request::device/folder_attach", "param:path", Medium),
     ("dispatch_request::fs/complete", "resolve:resolve_fs_path_with_state", Dir),

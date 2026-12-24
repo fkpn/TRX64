@@ -814,22 +814,20 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /shader [help]       RetroArch .slangp shaders: load <preset>|off|params|param|reset|save
   /pad [help]          gamepads: port per pad, button map, autofire
 
-  Drives and speeders (unit defaults to 8; a command alone shows the current setting):
+  Speeders (unit defaults to 8; a command alone shows the current setting):
+  /speeder [unit] <preset>|none           set up a whole speeder from speeders.toml in the
+                                          ROM folder: cable, drive RAM, board, ROMs, cartridge
+  /speeder list                           the presets in speeders.toml
+  The pieces one by one:
   /parallel [unit] standard|off           user-port parallel cable
   /driveram [unit] 8000|2000,4000,…|off   drive RAM expansion, 8 KiB banks at $2000-$A000
-  /speeder [unit] profdos-r4|none [rom]   speeder board in the drive (resets the drive)
+  /driveboard [unit] profdos-r3r4|diskdemon|none [rom]   board in the drive; its ROM
+                                          is Denise's \"Expanded\" slot (resets the drive)
   /fastloader profdos <rom>|none          fast-loader cartridge in the expansion port
   /rom                                    show the KERNAL and drive ROMs in use
   /rom kernal <file|default>              your own C64 KERNAL
-  /rom drive [unit] <file|default>        your own drive DOS
-  /fastloader and /rom power-cycle the C64. All of these stay set across power cycles.
-  Examples:
-    SpeedDOS:            /parallel standard   /rom kernal <kernal>   /rom drive <dos>
-    ProfDOS, user port:  /parallel standard   /driveram 4000   /rom drive <1541 dos>
-                         /speeder profdos-r4 <expanded_1541.rom>
-                         /rom kernal <kernal_userport_release_4.rom>
-    ProfDOS, cartridge:  as the user-port version, but instead of /rom kernal:
-                         /fastloader profdos <kernal_expansionport_release_3.rom>
+  /rom drive [unit] <file|default>        your own drive DOS (Denise's 1541 slot)
+  /speeder, /fastloader and /rom power-cycle the C64. All stay set across power cycles.
 
   !-commands (the filesystem — the monitor file shell, re-prefixed):
   !pwd  !cd <dir>  !ls|!dir [dir]  !mkdir <dir>  !rmdir <dir>

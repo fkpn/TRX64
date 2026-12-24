@@ -73,14 +73,22 @@ struct Cli {
     #[arg(long, value_name = "BANKS")]
     drive_ram: Option<String>,
 
-    /// Fit a speeder board in drive 8 (fork, P6): `profdos-r4` (Professional DOS R3/R4;
-    /// with `--parallel-cable` and `--drive-ram 4000`). Live: `/speeder 8 <board> [rom]`.
-    #[arg(long, value_name = "BOARD")]
+    /// Set up a speeder in drive 8 from the ROM directory's speeders.toml (fork, P6):
+    /// the cable, drive RAM, board, ROMs and cartridge it names, e.g. `profdos-r4`.
+    /// Live: `/speeder [8] <preset>|none|list`.
+    #[arg(long, value_name = "PRESET")]
     speeder: Option<String>,
 
-    /// The speeder board's own ROM (Denise's "expanded" firmware, 16 KiB for Professional DOS).
+    /// Fit a board in drive 8 (fork, P6): `profdos-r3r4` (Professional DOS R3/R4, RapiDOS
+    /// Professional) or `diskdemon`; with `--parallel-cable` and `--drive-ram 4000`.
+    /// Live: `/driveboard 8 <board> [rom]`.
+    #[arg(long, value_name = "BOARD")]
+    drive_board: Option<String>,
+
+    /// The drive board's own ROM (Denise's "Expanded" slot): 16/32 KiB for Professional DOS,
+    /// 32 KiB for the Disk Demon.
     #[arg(long, value_name = "FILE")]
-    speeder_rom: Option<PathBuf>,
+    drive_board_rom: Option<PathBuf>,
 
     /// Plug a fast-loader cartridge into the expansion port (fork, P6): `profdos` (the
     /// Professional DOS expansion-port version), with `--fastloader-rom`. Its ROM stands
@@ -638,16 +646,22 @@ fn main() {
             std::process::exit(2);
         }
     }
-    if cli.speeder.is_some() || cli.speeder_rom.is_some() {
+    if let Some(preset) = &cli.speeder {
+        if let Err(e) = engine.rpc("session/speeder", serde_json::json!({ "unit": 8, "preset": preset })) {
+            eprintln!("--speeder: {e}");
+            std::process::exit(2);
+        }
+    }
+    if cli.drive_board.is_some() || cli.drive_board_rom.is_some() {
         let mut p = serde_json::json!({ "unit": 8 });
-        if let Some(b) = &cli.speeder {
+        if let Some(b) = &cli.drive_board {
             p["board"] = serde_json::json!(b);
         }
-        if let Some(r) = &cli.speeder_rom {
+        if let Some(r) = &cli.drive_board_rom {
             p["rom"] = serde_json::json!(r.to_string_lossy());
         }
-        if let Err(e) = engine.rpc("session/drive_speeder", p) {
-            eprintln!("--speeder: {e}");
+        if let Err(e) = engine.rpc("session/drive_board", p) {
+            eprintln!("--drive-board: {e}");
             std::process::exit(2);
         }
     }

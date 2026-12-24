@@ -98,6 +98,9 @@ pub struct Session {
     /// Fork, P6 — the board ROM the user chose for each position (name, bytes): session
     /// configuration like [`CustomRoms`]. `None`: the drive ROM's DOS stands in.
     pub speeder_roms: [Option<(String, Vec<u8>)>; 2],
+    /// Fork, P6 — the `speeders.toml` preset last set at positions A and B; cleared when
+    /// one of its pieces is changed by hand.
+    pub speeder_preset: [Option<String>; 2],
 }
 
 /// Fork, P4 — ROM images the user chose (`None` = the ROM directory's).
@@ -275,6 +278,7 @@ impl Session {
             ram_expansion_held: [0, 0],
             speeder_held: Default::default(),
             speeder_roms: [None, None],
+            speeder_preset: [None, None],
         }
     }
 

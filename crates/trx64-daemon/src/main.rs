@@ -6787,8 +6787,8 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_ram", p, format!("DRIVE {unit} RAM EXPANSION"))
         }
-        // Fork, P6 — `speeder [unit] [none|profdos-r4] [<board ROM>|default]`.
-        "speeder" => {
+        // Fork, P6 — `driveboard [unit] [none|profdos-r3r4|diskdemon] [<board ROM>|default]`.
+        "driveboard" | "board" => {
             // `arg` is what follows the verb: its first token is the unit or the board.
             let mut toks = arg.split_whitespace().peekable();
             let mut unit = 8u64;
@@ -6806,7 +6806,39 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
                     p["rom"] = json!(unquote_arg(&rest.join(" ")));
                 }
             }
-            ("session/drive_speeder", p, format!("DRIVE {unit} SPEEDER"))
+            ("session/drive_board", p, format!("DRIVE {unit} BOARD"))
+        }
+        // Fork, P6 — `speeder [unit] [<preset>|none|list]`: a whole fast-loader setup from
+        // the ROM directory's speeders.toml.
+        "speeder" | "speeders" => {
+            let mut toks = arg.split_whitespace().peekable();
+            let mut unit = 8u64;
+            if let Some(t) = toks.peek() {
+                if let Ok(u) = t.trim_start_matches("drive").parse::<u64>() {
+                    unit = u;
+                    toks.next();
+                }
+            }
+            let mut p = json!({ "unit": unit });
+            match toks.next() {
+                Some(t) if t.eq_ignore_ascii_case("list") => {
+                    let inner = Request { jsonrpc: req.jsonrpc.clone(), id: req.id.clone(), method: "session/speeder".into(), params: json!({ "list": true }) };
+                    let r = dispatch(inner, state);
+                    if let Some(e) = r.error {
+                        return Some(Response::ok(req.id.clone(), json!({ "error": format!("speeder: {}", e.message) })));
+                    }
+                    let body = r.result.unwrap_or(Value::Null);
+                    let mut out = format!("SPEEDER PRESETS — {}\n", body["file"].as_str().unwrap_or(""));
+                    for p in body["presets"].as_array().into_iter().flatten() {
+                        out.push_str(&format!("  {:<24} {}\n", p["preset"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("")));
+                    }
+                    out.push_str("speeder [unit] <preset> sets one up (power-cycles the C64); speeder none takes it all out.");
+                    return Some(monitor_text(req, &out));
+                }
+                Some(t) => p["preset"] = json!(t.to_ascii_lowercase()),
+                None => {}
+            }
+            ("session/speeder", p, format!("DRIVE {unit} SPEEDER"))
         }
         // Fork, P6 — `fastloader [profdos|none] [<cartridge ROM>]`.
         "fastloader" | "fastload" => {
@@ -8169,6 +8201,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 // Also the power-on setting (switched off, the machine here is a placeholder).
                 let slot = if pos == DrivePosition::A { 0 } else { 1 };
                 st.session.parallel_held[slot] = kind;
+                st.session.speeder_preset[slot] = None;
             }
             let d = st.session.machine.drive(pos);
             let board = d.board();
@@ -8205,6 +8238,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 // Also the power-on setting (switched off, the machine here is a placeholder).
                 let slot = if pos == DrivePosition::A { 0 } else { 1 };
                 st.session.ram_expansion_held[slot] = mask;
+                st.session.speeder_preset[slot] = None;
             }
             let d = st.session.machine.drive(pos);
             Response::ok(id, json!({
@@ -8214,21 +8248,21 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             }))
         }
 
-        // Fork, P6 — the speeder board at `unit` (drive_speeder.rs, ported from Denise). `board`
-        // ("profdos-r4", "none") fits or removes it; `rom` is the board's own ROM file
-        // (Denise's "expanded" firmware, 16 KiB for Professional DOS) or "default" for the
+        // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
+        // `board` ("profdos-r3r4", "diskdemon", "none") fits or removes it; `rom` is the board's
+        // own ROM file (Denise's "expanded" firmware, 16/32 KiB) or "default" for the
         // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
-        "session/drive_speeder" => {
+        "session/drive_board" => {
             use trx64_core::drive_speeder::SpeederKind;
             let unit = match unit_param(&req.params) {
                 Ok(u) => u,
-                Err(e) => return Response::err(id, -32602, format!("session/drive_speeder: {e}")),
+                Err(e) => return Response::err(id, -32602, format!("session/drive_board: {e}")),
             };
             let mut st = state.lock().unwrap();
             let pos = match drive_position(&st, unit) {
                 Ok(p) => p,
-                Err(e) => return Response::err(id, -32602, format!("session/drive_speeder: {e}")),
+                Err(e) => return Response::err(id, -32602, format!("session/drive_board: {e}")),
             };
             let slot = if pos == trx64_core::drive::DrivePosition::A { 0 } else { 1 };
             let board = req.params.get("board").and_then(|v| v.as_str());
@@ -8237,7 +8271,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 let kind = match board {
                     Some(b) => match SpeederKind::parse(b) {
                         Some(k) => k,
-                        None => return Response::err(id, -32602, format!("session/drive_speeder: unknown board '{b}' (profdos-r4 | none)")),
+                        None => return Response::err(id, -32602, format!("session/drive_board: unknown board '{b}' ({})", SpeederKind::NAMES)),
                     },
                     None => st.session.machine.drive(pos).speeder(),
                 };
@@ -8250,27 +8284,31 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                             Ok(bytes) => {
                                 // Checked now even with no board fitted yet: a ROM kept for a
                                 // later fit must already be one the board takes.
-                                let want = kind.rom_size().unwrap_or(trx64_core::drive_speeder::PROFDOS_ROM_SIZE);
-                                if bytes.len() != want {
+                                let sizes = match kind.rom_sizes() {
+                                    [] => &[trx64_core::drive_speeder::PROFDOS_ROM_SIZE][..],
+                                    s => s,
+                                };
+                                if !sizes.contains(&bytes.len()) {
                                     return Response::err(id, -32602, format!(
-                                        "session/drive_speeder: {} is {} bytes; a board ROM is {}",
-                                        path.display(), bytes.len(), want
+                                        "session/drive_board: {} is {} bytes; a board ROM is {}",
+                                        path.display(), bytes.len(), trx64_core::drive_speeder::sizes_text(sizes)
                                     ));
                                 }
                                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.to_string());
                                 Some(Some((name, bytes)))
                             }
-                            Err(e) => return Response::err(id, -32602, format!("session/drive_speeder: {}: {e}", path.display())),
+                            Err(e) => return Response::err(id, -32602, format!("session/drive_board: {}: {e}", path.display())),
                         }
                     }
                 };
                 let d = st.session.machine.drive_mut(pos);
                 if let Err(e) = d.set_speeder(kind) {
-                    return Response::err(id, -32602, format!("session/drive_speeder: {e}"));
+                    return Response::err(id, -32602, format!("session/drive_board: {e}"));
                 }
                 // Also the power-on setting: switched off, the machine here is a placeholder
                 // and `power_on` builds the drives from the held values.
                 st.session.speeder_held[slot] = kind;
+                st.session.speeder_preset[slot] = None;
                 if let Some(choice) = rom_choice {
                     st.session.speeder_roms[slot] = choice;
                 }
@@ -8278,7 +8316,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 let d = st.session.machine.drive_mut(pos);
                 if d.speeder() != SpeederKind::None {
                     if let Err(e) = d.set_speeder_rom(bytes) {
-                        return Response::err(id, -32602, format!("session/drive_speeder: {e}"));
+                        return Response::err(id, -32602, format!("session/drive_board: {e}"));
                     }
                 }
                 if d.powered() {
@@ -8293,12 +8331,161 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             };
             Response::ok(id, json!({
                 "unit": unit,
-                "speeder": d.speeder().name(),
+                "driveboard": d.speeder().name(),
                 "rom": rom_name,
                 "board": d.board().name(),
                 "parallelCable": d.parallel_cable().name(),
                 "ramExpansion": trx64_core::drive::ram_expansion_name(d.ram_expansion()),
             }))
+        }
+
+        // Fork, P6 — a speeder preset from `speeders.toml` (the first in the ROM directories):
+        // `preset` names one, which sets every piece at `unit` — the parallel cable, drive RAM,
+        // drive board and its ROM, the drive DOS, the KERNAL or the fast-loader cartridge — and
+        // power-cycles the C64; a piece the preset leaves out goes back to stock. "none" takes
+        // them all out. `list`: the file's presets. Without either: what is set.
+        "session/speeder" => {
+            use trx64_core::drive_speeder::SpeederKind;
+            use trx64_core::speeder_preset::{Preset, PresetFile, PRESET_FILE};
+            let unit = match unit_param(&req.params) {
+                Ok(u) => u,
+                Err(e) => return Response::err(id, -32602, format!("session/speeder: {e}")),
+            };
+            let mut st = state.lock().unwrap();
+            let pos = match drive_position(&st, unit) {
+                Ok(p) => p,
+                Err(e) => return Response::err(id, -32602, format!("session/speeder: {e}")),
+            };
+            let slot = if pos == DrivePosition::A { 0 } else { 1 };
+            let dirs = if st.session.rom_dirs.is_empty() { rom_candidates() } else { st.session.rom_dirs.clone() };
+            let report = |st: &State| {
+                let s = &st.session;
+                let name = |o: &Option<(String, Vec<u8>)>| o.as_ref().map(|(n, _)| json!(n)).unwrap_or(json!("default"));
+                json!({
+                    "unit": unit,
+                    "preset": s.speeder_preset[slot].clone().map(|p| json!(p)).unwrap_or(json!(null)),
+                    "parallel": s.parallel_held[slot].name(),
+                    "driveram": trx64_core::drive::ram_expansion_name(s.ram_expansion_held[slot]),
+                    "driveboard": s.speeder_held[slot].name(),
+                    "expanded": if s.speeder_held[slot] == SpeederKind::None { json!(null) } else { name(&s.speeder_roms[slot]) },
+                    "drive": name(&s.custom_roms.drive[slot]),
+                    "kernal": name(&s.custom_roms.kernal),
+                    "fastloader": s.custom_roms.fastloader.as_ref()
+                        .map(|(k, n, _)| json!(format!("{} ({n})", k.name()))).unwrap_or(json!("none")),
+                })
+            };
+            let file = match PresetFile::find(&dirs) {
+                Ok(f) => f,
+                Err(e) => return Response::err(id, -32602, format!("session/speeder: {e}")),
+            };
+            let no_file = || {
+                format!(
+                    "session/speeder: no {PRESET_FILE} in the ROM directories ({}) — copy docs/speeders.example.toml from the TRX64 sources there and edit it",
+                    dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+                )
+            };
+            if req.params.get("list").and_then(|v| v.as_bool()) == Some(true) {
+                let Some(f) = file else { return Response::err(id, -32602, no_file()) };
+                let presets: Vec<Value> = f.presets.iter()
+                    .map(|(k, p)| json!({ "preset": k, "name": p.name.clone().unwrap_or_default() }))
+                    .collect();
+                return Response::ok(id, json!({ "file": f.path.display().to_string(), "presets": presets }));
+            }
+            let Some(want) = req.params.get("preset").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()) else {
+                return Response::ok(id, report(&st));
+            };
+            let stock = Preset::default();
+            let (preset, label) = if matches!(want.as_str(), "none" | "off" | "stock") {
+                (&stock, None)
+            } else {
+                let Some(f) = &file else { return Response::err(id, -32602, no_file()) };
+                match f.get(&want) {
+                    Some(p) => (p, Some(want.clone())),
+                    None => return Response::err(id, -32602, format!(
+                        "session/speeder: no preset '{want}' in {} ({})",
+                        f.path.display(),
+                        f.presets.keys().cloned().collect::<Vec<_>>().join(", ")
+                    )),
+                }
+            };
+            // Everything is read and checked before anything changes.
+            let read = |rel: &Option<String>, what: &str, sizes: &[usize]| -> Result<Option<(String, Vec<u8>)>, String> {
+                let Some(rel) = rel else { return Ok(None) };
+                let path = file.as_ref().map(|f| f.rom_path(rel)).unwrap_or_else(|| PathBuf::from(rel));
+                let bytes = std::fs::read(&path).map_err(|e| format!("session/speeder: {what} {}: {e}", path.display()))?;
+                if !sizes.contains(&bytes.len()) {
+                    return Err(format!(
+                        "session/speeder: {what} {} is {} bytes; it should be {}",
+                        path.display(), bytes.len(), trx64_core::drive_speeder::sizes_text(sizes)
+                    ));
+                }
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| rel.clone());
+                Ok(Some((name, bytes)))
+            };
+            let cable = preset.parallel.as_deref().and_then(trx64_core::parallel::ParallelCableKind::parse).unwrap_or_default();
+            let mask = match preset.driveram.as_deref().map(trx64_core::drive::parse_ram_expansion) {
+                None => 0,
+                Some(Ok(m)) => m,
+                Some(Err(e)) => return Response::err(id, -32602, format!("session/speeder: driveram: {e}")),
+            };
+            let board = preset.driveboard.as_deref().and_then(SpeederKind::parse).unwrap_or(SpeederKind::None);
+            let cart = preset.fastloader.as_deref()
+                .filter(|f| !matches!(f.to_ascii_lowercase().as_str(), "none" | "off"))
+                .and_then(trx64_core::fastloader::FastloaderKind::parse);
+            let kernal_sizes: &[usize] = if cart.is_some() { &[0x2000, 0x2002] } else { &[0x2000] };
+            let roms = (|| -> Result<_, String> {
+                Ok((
+                    read(&preset.kernal, "kernal", kernal_sizes)?,
+                    read(&preset.drive, "drive", &[0x4000, 0x8000])?,
+                    read(&preset.expanded, "expanded", board.rom_sizes())?,
+                ))
+            })();
+            let (kernal, drive, expanded) = match roms {
+                Ok(r) => r,
+                Err(e) => return Response::err(id, -32602, e),
+            };
+            if *preset != stock && st.session.machine.drive(pos).board() != trx64_core::drive::Board::B1541 {
+                return Response::err(id, -32602, format!(
+                    "session/speeder: drive {unit} is a {}; the presets are for a 1541", st.session.machine.drive(pos).board().name()
+                ));
+            }
+            if cart.is_some() && st.session.machine.cartridge.is_some() {
+                return Response::err(id, -32602, "session/speeder: the expansion port holds a cartridge — detach it first");
+            }
+            // Set while the C64 is off: `power_on` builds the drives and the KERNAL from the
+            // held values, and `power_off` would read them back from the machine.
+            let powered = st.session.powered;
+            st.audio_epoch += 1;
+            if powered {
+                do_power_off(&mut st);
+            }
+            st.session.parallel_held[slot] = cable;
+            st.session.ram_expansion_held[slot] = mask;
+            st.session.speeder_held[slot] = board;
+            st.session.speeder_roms[slot] = expanded;
+            st.session.custom_roms.drive[slot] = drive;
+            match cart {
+                Some(k) => {
+                    let (n, b) = kernal.expect("checked: a cartridge preset names its ROM");
+                    st.session.custom_roms.fastloader = Some((k, n, b));
+                    st.session.custom_roms.kernal = None;
+                }
+                None => {
+                    st.session.custom_roms.fastloader = None;
+                    st.session.custom_roms.kernal = kernal;
+                }
+            }
+            st.session.speeder_preset[slot] = label;
+            if powered {
+                do_power_on(&mut st);
+            } else {
+                // The switched-off machine is a placeholder; keep its drive in step for reports.
+                let d = st.session.machine.drive_mut(pos);
+                d.set_parallel_cable(cable);
+                let _ = d.set_ram_expansion(mask);
+                let _ = d.set_speeder(board);
+            }
+            Response::ok(id, report(&st))
         }
 
         // Fork, P6 — a fast-loader cartridge in the expansion port (fastloader.rs, from
@@ -8350,6 +8537,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 }
                 st.session.custom_roms.fastloader = Some((k, rom.0, rom.1));
             }
+            st.session.speeder_preset = [None, None];
             // The machine boots with the cartridge in (or out): the power-cycle composition.
             st.audio_epoch += 1;
             if st.session.powered {
@@ -8416,6 +8604,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 }
                 other => return Response::err(id, -32602, format!("session/rom: unknown target '{other}' (kernal | drive)")),
             }
+            st.session.speeder_preset = [None, None];
             // The machine boots on the new set: the power-cycle composition (see
             // `session/reset` cold). A ROM back to the default comes from the directory.
             st.audio_epoch += 1;
@@ -20183,6 +20372,77 @@ mod batch1_tests {
             params,
         };
         dispatch(req, state).error.expect("expected an error")
+    }
+
+    /// Fork, P6 — `session/speeder`: a preset from the ROM directory's speeders.toml sets
+    /// every piece at once, a piece it leaves out goes back to stock, a piece changed by
+    /// hand clears the preset's name, and a wrong file is refused before anything changes.
+    #[test]
+    fn a_speeder_preset_sets_every_piece_and_none_takes_them_out() {
+        let dir = std::env::temp_dir().join(format!("trx64-speeders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pd")).unwrap();
+        std::fs::write(dir.join("pd/kernal.rom"), vec![0u8; 0x2000]).unwrap();
+        std::fs::write(dir.join("pd/expanded.rom"), vec![0u8; 0x4000]).unwrap();
+        std::fs::write(dir.join("pd/dd.bin"), vec![0u8; 0x8000]).unwrap();
+        std::fs::write(dir.join("speeders.toml"), r#"
+[profdos-r4]
+name = "ProfDOS R4"
+parallel = "standard"
+driveram = "4000"
+driveboard = "profdos-r3r4"
+expanded = "pd/expanded.rom"
+kernal = "pd/kernal.rom"
+
+[profdos-r3]
+parallel = "standard"
+driveram = "4000"
+driveboard = "profdos-r3r4"
+expanded = "pd/expanded.rom"
+kernal = "pd/kernal.rom"
+fastloader = "profdos"
+
+[wrong-size]
+driveboard = "diskdemon"
+expanded = "pd/expanded.rom"
+"#).unwrap();
+        let st = make_state();
+        st.lock().unwrap().session.rom_dirs = vec![dir.clone()];
+
+        let list = call(&st, "session/speeder", json!({ "list": true }));
+        let names: Vec<&str> = list["presets"].as_array().unwrap().iter().map(|p| p["preset"].as_str().unwrap()).collect();
+        assert_eq!(names, ["profdos-r3", "profdos-r4", "wrong-size"]);
+
+        let r = call(&st, "session/speeder", json!({ "unit": 8, "preset": "profdos-r4" }));
+        assert_eq!(r["preset"], "profdos-r4", "{r}");
+        assert_eq!(r["parallel"], "standard");
+        assert_eq!(r["driveram"], "4000");
+        assert_eq!(r["driveboard"], "profdos-r3r4");
+        assert_eq!(r["expanded"], "expanded.rom");
+        assert_eq!(r["kernal"], "kernal.rom");
+        assert_eq!(r["fastloader"], "none");
+
+        // The cartridge version: the KERNAL socket goes back to stock, its ROM is the cart's.
+        let r = call(&st, "session/speeder", json!({ "preset": "ProfDOS-R3" }));
+        assert_eq!(r["kernal"], "default", "{r}");
+        assert_eq!(r["fastloader"], "profdos (kernal.rom)");
+
+        // A wrong ROM is refused and nothing changes.
+        let e = call_err(&st, "session/speeder", json!({ "preset": "wrong-size" }));
+        assert!(e.message.contains("32768"), "{}", e.message);
+        assert_eq!(call(&st, "session/speeder", json!({}))["preset"], "profdos-r3");
+        let e = call_err(&st, "session/speeder", json!({ "preset": "warp9" }));
+        assert!(e.message.contains("profdos-r4"), "the error lists the presets: {}", e.message);
+
+        // A piece changed by hand: the setup is no longer the preset.
+        call(&st, "session/drive_parallel", json!({ "unit": 8, "cable": "none" }));
+        assert!(call(&st, "session/speeder", json!({}))["preset"].is_null());
+
+        let r = call(&st, "session/speeder", json!({ "preset": "none" }));
+        for (k, v) in [("parallel", "none"), ("driveram", "none"), ("driveboard", "none"), ("kernal", "default"), ("fastloader", "none")] {
+            assert_eq!(r[k], v, "{k}: {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

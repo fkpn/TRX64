@@ -1,0 +1,136 @@
+# TRX64 speeder presets: `/speeder <preset>` in the cockpit, `--speeder <preset>` on the
+# command line, `/speeder list` to see them. TRX64 uses the first speeders.toml it finds in
+# its ROM folders. ROM paths are relative to this file's folder.
+#
+# A preset names the whole setup. A key left out means stock: no cable, no drive RAM, no
+# board, and the ROM folder's KERNAL and 1541 DOS.
+#
+#   name       = text shown by /speeder list
+#   parallel   = "standard"              user-port parallel cable
+#   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
+#   driveboard = "profdos-r3r4" | "diskdemon"   board fitted in the drive
+#   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
+#   drive      = file                    the drive DOS (Denise's 1541 slot)
+#   kernal     = file                    the C64 KERNAL...
+#   fastloader = "profdos"               ...or, with this, the ROM of an expansion-port cartridge
+#
+# Naming: <family>[-<version>][-cart], lowercase. "-cart" marks the expansion-port version of
+# a product that also came for the user port.
+
+# ── SpeedDOS family: cable + KERNAL + DOS ─────────────────────────────────────────────
+
+[speeddos]
+name     = "SpeedDOS Plus, 35-track DOS"
+parallel = "standard"
+kernal   = "SpeedDOS/C64-SpeedDOS-Plus.rom"
+drive    = "SpeedDOS/1541-SpeedDOS-35.rom"
+
+[speeddos-expert]
+name     = "SpeedDOS Expert (8 KiB drive RAM at $A000)"
+parallel = "standard"
+driveram = "a000"
+kernal   = "SpeedDOS/SpeedDOS Expert/C64_SpeedDOS-Expert.rom"
+drive    = "SpeedDOS/SpeedDOS Expert/1541_SpeedDOS_Expert.bin"
+
+[rapidos]
+name     = "RapiDOS"
+parallel = "standard"
+kernal   = "SpeedDOS/RapiDOS/kernal_rom64.cld"
+drive    = "SpeedDOS/RapiDOS/1541both_rom.cld"
+
+# ── DolphinDOS ──────────────────────────────────────────────────────────────────────────
+
+[dolphindos-v2]
+name     = "DolphinDOS 2 (8 KiB drive RAM at $8000)"
+parallel = "standard"
+driveram = "8000"
+kernal   = "DolphinDOS/DolphinDOSv2/kernal_userport.bin"
+drive    = "DolphinDOS/DolphinDOSv2/1541_or_II.bin"
+
+[dolphindos-v2-ultimate]
+name     = "DolphinDOS 2 Ultimate (16 KiB drive RAM at $4000-$7FFF)"
+parallel = "standard"
+driveram = "4000,6000"
+kernal   = "DolphinDOS/DolphinDOSv2 Ultimate/kernal_userport.rom"
+drive    = "DolphinDOS/DolphinDOSv2 Ultimate/1541_or_II.rom"
+
+# Not built yet: the board's 6821 PIA at $5000 takes the cable in the drive.
+# [dolphindos-v3]
+# name       = "DolphinDOS 3"
+# parallel   = "standard"
+# driveboard = "dolphindos-v3"
+# kernal     = "DolphinDOS/DolphinDOSv3/kernal_userport_v2_will_be_used_in_v3_too.bin"
+# drive      = "DolphinDOS/DolphinDOSv3/1541_or_II_1570_1571.bin"
+
+# ── Professional DOS family: cable + $4000 RAM + the R3/R4 board ────────────────────────
+
+[profdos-r4]
+name       = "Professional DOS R4 (user port)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "profdos-r3r4"
+expanded   = "ProfessionalDOS/ProfessionalDOS R3-R4/expanded_1541.rom"
+kernal     = "ProfessionalDOS/ProfessionalDOS R3-R4/kernal_userport_release_4.rom"
+
+[profdos-r3]
+name       = "Professional DOS R3 (expansion-port cartridge)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "profdos-r3r4"
+expanded   = "ProfessionalDOS/ProfessionalDOS R3-R4/expanded_1541.rom"
+kernal     = "ProfessionalDOS/ProfessionalDOS R3-R4/kernal_expansionport_release_3.rom"
+fastloader = "profdos"
+
+# The 32 KiB ROM's second half is the stock CBM DOS (a switch on the real board); the R3/R4
+# board runs the first half, as in Denise.
+[rapidos-pro]
+name       = "RapiDOS Professional (user port)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "profdos-r3r4"
+expanded   = "ProfessionalDOS/RapiDOS Professional/RapiDOS_pro_20_drive.bin"
+kernal     = "ProfessionalDOS/RapiDOS Professional/RapiDOS_pro_20_kernal.bin"
+
+# ── Disk Demon: Datel's R4 board, with a banked 32 KiB ROM and its own clock control ────
+
+[diskdemon]
+name       = "Disk Demon (user port)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "diskdemon"
+expanded   = "DiskDemon/DISKDEMON_Original_1541_ROM.bin"
+kernal     = "DiskDemon/diskdemon_Single-Kernal-8k.bin"
+
+# A home-built expansion-port version from the ProfDOS R3 cartridge and the Disk Demon ROMs:
+# experimental. Its drive code switches the clock the Disk Demon way ($6806 = 2 MHz), so it
+# needs the diskdemon board; on the profdos-r3r4 board it stays at 1 MHz and cannot load.
+[diskdemon-cart]
+name       = "Disk Demon 4.4, expansion-port build (experimental)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "diskdemon"
+expanded   = "DiskDemon/Expansion port/DiskDemon_drive_v4.4.bin"
+kernal     = "DiskDemon/Expansion port/DiskDemon_kernal_expport_v4.4.bin"
+fastloader = "profdos"
+
+# Not built yet: the board below.
+# [profdos-v1]
+# name       = "Professional DOS v1"
+# parallel   = "standard"
+# driveram   = "4000"
+# driveboard = "profdos-v1"
+# expanded   = "ProfessionalDOS/ProfessionalDOS v1/expanded_1541.rom"
+# kernal     = "ProfessionalDOS/ProfessionalDOS v1/kernal_userport.rom"
+
+# ── Prologic DOS: the board carries a PIA (Classic) or a 2 MHz switch (original) ─────────
+# [prologic]               driveboard = "prologic",         expanded = PrologicDOS/original/expanded_1541_v16.bin
+# [prologic-cart]          the same with fastloader = "prologic"
+# [prologic-classic]       driveboard = "prologic-classic", expanded = PrologicDOS/classic/expanded_1541.rom
+# [prologic-classic-cart]  the same with fastloader = "prologic"
+
+# ── Expansion-port-only and others ──────────────────────────────────────────────────────
+# [turbotrans]   driveboard = "turbotrans", expanded = TurboTrans/expanded_v34.rom, fastloader = "turbotrans"
+# [stardos]      fastloader = "stardos"
+# [supercard]    driveboard = "supercard" (8 KiB drive RAM + ROM), no KERNAL
+# [phantom]      driveboard = "phantom", expanded = Phantom/Intel.27256.Drive.Board.EPROM.cachefix.bin,
+#                kernal = Phantom/Phantom.Kernal.V1.07.bin, parallel = "standard"

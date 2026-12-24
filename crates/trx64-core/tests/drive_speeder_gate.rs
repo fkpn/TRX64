@@ -47,7 +47,7 @@ fn count(ctl: u16, cycles: u64) -> Option<(Machine, u32)> {
     let mut m = Machine::new();
     m.boot_from_dir(&dir).expect("boot ROMs");
     run(&mut m, 2_500_000);
-    m.drive8.set_speeder(SpeederKind::ProfDosR4).expect("a 1541 takes the board");
+    m.drive8.set_speeder(SpeederKind::ProfDosR3R4).expect("a 1541 takes the board");
     for (i, b) in counter(ctl).iter().enumerate() {
         m.drive8.drive_ram_write(0x0300 + i as u16, *b);
     }
@@ -85,13 +85,13 @@ fn the_board_rides_a_checkpoint() {
     let blob = trx64_core::drive_snapshot::capture_drive1541(&mut m.drive8.clone());
     let cp = capture_runtime_checkpoint(&m, "", "", Some(&blob), None, None, None);
     let part = serde_json::to_string(&cp["drivePart"]).unwrap();
-    assert!(part.contains("\"speeder\"") && part.contains("profdos-r4"), "{part}");
+    assert!(part.contains("\"speeder\"") && part.contains("profdos-r3r4"), "{part}");
 
     let dir = rom_dir().unwrap();
     let mut m2 = Machine::new();
     m2.boot_from_dir(&dir).expect("boot ROMs");
     restore_runtime_checkpoint(&mut m2, &cp).expect("restore");
-    assert_eq!(m2.drive8.speeder(), SpeederKind::ProfDosR4);
+    assert_eq!(m2.drive8.speeder(), SpeederKind::ProfDosR3R4);
     assert!(m2.drive8.speeder_fast(), "the clock comes back at 2 MHz");
     let mut a = m;
     let mut b = m2;
@@ -113,7 +113,7 @@ fn the_board_rides_a_checkpoint() {
 #[test]
 fn only_a_1541_takes_a_board() {
     let mut m = Machine::new();
-    assert!(m.drive8.set_speeder(SpeederKind::ProfDosR4).is_ok());
+    assert!(m.drive8.set_speeder(SpeederKind::ProfDosR3R4).is_ok());
     assert!(m.drive8.set_speeder(SpeederKind::None).is_ok());
     assert!(m.drive8.set_speeder_rom(Some(vec![0; 100])).is_err() || m.drive8.speeder() == SpeederKind::None);
 }

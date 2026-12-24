@@ -8,6 +8,8 @@
 //!   TRX64_ROM_DIR=<stock ROMs, a stock 1541 DOS> TRX64_PROFDOS_KERNAL=<8 KiB KERNAL>
 //!   TRX64_PROFDOS_ROM=<16 KiB board ROM>
 //!   TRX64_PROFDOS_EXP_KERNAL=<8 KiB expansion-port KERNAL>  (the cartridge version)
+//!   TRX64_PROFDOS_BOARD=diskdemon  (optional: the board, default profdos-r3r4 — a Disk
+//!   Demon with its 32 KiB ROM in TRX64_PROFDOS_ROM)
 //!   cargo test --release -p trx64-core --test profdos_gate -- --nocapture
 //!
 //! Without them the tests print `[skip]` and pass.
@@ -37,6 +39,11 @@ fn profdos() -> Option<(Vec<u8>, Vec<u8>)> {
     let k = std::env::var_os("TRX64_PROFDOS_KERNAL")?;
     let r = std::env::var_os("TRX64_PROFDOS_ROM")?;
     Some((std::fs::read(k).ok()?, std::fs::read(r).ok()?))
+}
+
+/// The board under test: `TRX64_PROFDOS_BOARD`, or the R3/R4 board.
+fn board_kind() -> SpeederKind {
+    std::env::var("TRX64_PROFDOS_BOARD").ok().and_then(|b| SpeederKind::parse(&b)).unwrap_or(SpeederKind::ProfDosR3R4)
 }
 
 fn run(m: &mut Machine, cycles: u64) {
@@ -178,8 +185,8 @@ fn load_via(dir: &Path, roms: &(Vec<u8>, Vec<u8>), board: bool, cartridge: bool,
     m.drive8.set_parallel_cable(ParallelCableKind::Standard);
     m.drive8.set_ram_expansion(0x02).expect("RAM at $4000");
     if board {
-        m.drive8.set_speeder(SpeederKind::ProfDosR4).expect("a 1541 takes the board");
-        m.drive8.set_speeder_rom(Some(roms.1.clone())).expect("a 16 KiB board ROM");
+        m.drive8.set_speeder(board_kind()).expect("a 1541 takes the board");
+        m.drive8.set_speeder_rom(Some(roms.1.clone())).expect("a 16 or 32 KiB board ROM");
     }
     m.drive8.power_on_reset();
     m.drive8.attach_disk(DiskImage { kind: DiskKind::D64, bytes: d64(), backing_path: None, read_only: false });

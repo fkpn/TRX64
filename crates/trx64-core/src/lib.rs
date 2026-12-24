@@ -63,6 +63,7 @@ pub mod model;
 pub mod pot;
 pub mod parallel;
 pub mod drive_speeder;
+pub mod speeder_preset;
 pub mod fastloader;
 pub mod native_snapshot;
 pub mod recorder;

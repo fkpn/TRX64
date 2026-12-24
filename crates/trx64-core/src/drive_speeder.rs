@@ -22,6 +22,15 @@
 //! (RAM, the VIAs, `$8000-$BFFF`) runs at 2 MHz, `A14` set (`$4000-$7FFF`, `$C000-$FFFF`)
 //! at 1 MHz. The board powers on at 1 MHz with automatic mode off.
 //!
+//! # Disk Demon (Denise `speeder == 16`)
+//!
+//! Datel's version of the R4 board, with a 32 KiB ROM in two banks. The map is the R4's
+//! (`$6000-$7FFF` through the same encoder, `$E000-$FFFF`), but the control decodes
+//! differently and is not consumed: a write with `(addr & $6800) == $6800` selects the bank
+//! (`A1` clear: the fallback bank, ROM `$4000-$7FFF`; set: the fast bank, `$0000-$3FFF`) and
+//! the clock (`A2` set: 2 MHz). There is no automatic mode. The board powers on at 1 MHz
+//! on the fast bank.
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -38,7 +47,8 @@
 
 use std::sync::Arc;
 
-/// Size of a Professional DOS board ROM.
+/// Size of a Professional DOS board ROM. A 32 KiB image (RapiDOS Professional, Disk Demon)
+/// is taken too: the R3/R4 board reads its first 16 KiB (the ROM is masked to its size).
 pub const PROFDOS_ROM_SIZE: usize = 0x4000;
 
 /// The board fitted in a drive.
@@ -47,36 +57,48 @@ pub enum SpeederKind {
     #[default]
     #[serde(rename = "none")]
     None,
-    /// Professional DOS Release 4 (Denise "ProfDOS R3/R4 1541").
-    #[serde(rename = "profdos-r4")]
-    ProfDosR4,
+    /// The Professional DOS R3/R4 board (Denise "ProfDOS R3/R4 1541"): R4 on the user
+    /// port, R3 with the expansion-port cartridge, also RapiDOS Professional. Checkpoints
+    /// written before the rename say "profdos-r4".
+    #[serde(rename = "profdos-r3r4", alias = "profdos-r4")]
+    ProfDosR3R4,
+    /// Datel Disk Demon (Denise "Disk Demon 1541"): the R4 board with a banked 32 KiB ROM
+    /// and its own clock-control decoding.
+    #[serde(rename = "diskdemon")]
+    DiskDemon,
 }
 
 impl SpeederKind {
     pub fn name(self) -> &'static str {
         match self {
             SpeederKind::None => "none",
-            SpeederKind::ProfDosR4 => "profdos-r4",
+            SpeederKind::ProfDosR3R4 => "profdos-r3r4",
+            SpeederKind::DiskDemon => "diskdemon",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
             "none" | "off" | "stock" => Some(SpeederKind::None),
-            "profdos-r4" | "profdos" | "profdos-r3" | "prof-dos" | "professional-dos" | "professionaldos" => {
-                Some(SpeederKind::ProfDosR4)
+            "profdos-r3r4" | "profdos-r4" | "profdos" | "profdos-r3" | "rapidos-pro" | "prof-dos" | "professional-dos" | "professionaldos" => {
+                Some(SpeederKind::ProfDosR3R4)
             }
+            "diskdemon" | "disk-demon" => Some(SpeederKind::DiskDemon),
             _ => None,
         }
     }
 
-    /// The size of the board ROM this kind takes, or `None` without a board.
-    pub fn rom_size(self) -> Option<usize> {
+    /// The board ROM sizes this kind takes (empty without a board).
+    pub fn rom_sizes(self) -> &'static [usize] {
         match self {
-            SpeederKind::None => None,
-            SpeederKind::ProfDosR4 => Some(PROFDOS_ROM_SIZE),
+            SpeederKind::None => &[],
+            SpeederKind::ProfDosR3R4 => &[PROFDOS_ROM_SIZE, 2 * PROFDOS_ROM_SIZE],
+            SpeederKind::DiskDemon => &[2 * PROFDOS_ROM_SIZE],
         }
     }
+
+    /// Every board name, for messages.
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | none";
 }
 
 /// The board's state for a checkpoint ([`crate::drive::DrivePart`]).
@@ -90,6 +112,9 @@ pub struct SpeederState {
     /// segment started at `core.clk - open_fast`).
     pub open_fast: u64,
     pub half: bool,
+    /// Disk Demon: the fallback ROM bank is selected (Denise `profDosFallback`).
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 /// The board in a checkpoint: which one, and its registers. Its ROM is not in a checkpoint
@@ -121,6 +146,8 @@ pub struct Speeder {
     fast_cycles: u64,
     /// Half a drive cycle of credit carried over (an odd number of fast cycles).
     half: bool,
+    /// Disk Demon: the fallback ROM bank (Denise `profDosFallback`).
+    fallback: bool,
 }
 
 /// What a bus access does once the board has seen it.
@@ -145,7 +172,7 @@ impl Speeder {
     /// Fit a board (or remove it with [`SpeederKind::None`]). The ROM is kept for a board
     /// of the same size; the registers come up as at power-on.
     pub fn set_kind(&mut self, kind: SpeederKind) {
-        if kind.rom_size() != self.kind.rom_size() && kind != SpeederKind::None {
+        if kind.rom_sizes() != self.kind.rom_sizes() && kind != SpeederKind::None {
             self.rom = None;
         }
         self.kind = kind;
@@ -157,9 +184,12 @@ impl Speeder {
         match rom {
             None => self.rom = None,
             Some(r) => {
-                let want = self.kind.rom_size().unwrap_or(PROFDOS_ROM_SIZE);
-                if r.len() != want {
-                    return Err(format!("a {} board ROM is {} bytes, not {}", self.kind.name(), want, r.len()));
+                let sizes = match self.kind.rom_sizes() {
+                    [] => &[PROFDOS_ROM_SIZE][..],
+                    s => s,
+                };
+                if !sizes.contains(&r.len()) {
+                    return Err(format!("a {} board ROM is {} bytes, not {}", self.kind.name(), sizes_text(sizes), r.len()));
                 }
                 self.rom = Some(Arc::new(r));
             }
@@ -176,6 +206,7 @@ impl Speeder {
         self.seg_start = 0;
         self.fast_cycles = 0;
         self.half = false;
+        self.fallback = false;
     }
 
     pub fn is_fast(&self) -> bool {
@@ -210,7 +241,16 @@ impl Speeder {
                 self.nibble = (a & 15) as u8;
             }
         }
-        self.rom_byte(drive_rom, (a & 0x1fff) as usize)
+        let bank = if self.fallback { 0x4000 } else { 0 };
+        self.rom_byte(drive_rom, bank | (a & 0x1fff) as usize)
+    }
+
+    /// The `$E000-$FFFF` window: board ROM `$2000-$3FFF`, or `$6000-$7FFF` on the Disk
+    /// Demon's fallback bank.
+    #[inline]
+    fn top_byte(&self, drive_rom: &[u8; 0x8000], addr: u16) -> u8 {
+        let bank = if self.fallback { 0x6000 } else { 0x2000 };
+        self.rom_byte(drive_rom, bank | (addr & 0x1fff) as usize)
     }
 
     /// The speed for the cycles after an access at `clk`. Returns whether it changed, so the
@@ -235,16 +275,21 @@ impl Speeder {
     pub fn read(&mut self, drive_rom: &[u8; 0x8000], addr: u16, clk: u64, speed_changed: &mut bool) -> Access {
         match self.kind {
             SpeederKind::None => Access::Pass,
-            SpeederKind::ProfDosR4 => {
+            SpeederKind::ProfDosR3R4 => {
                 if self.auto_speed {
                     *speed_changed |= self.set_fast(addr & 0x4000 == 0, clk);
                 }
                 match addr & 0xe000 {
                     0x6000 => Access::Value(self.encoder(drive_rom, addr, true)),
-                    0xe000 => Access::Value(self.rom_byte(drive_rom, 0x2000 | (addr & 0x1fff) as usize)),
+                    0xe000 => Access::Value(self.top_byte(drive_rom, addr)),
                     _ => Access::Pass,
                 }
             }
+            SpeederKind::DiskDemon => match addr & 0xe000 {
+                0x6000 => Access::Value(self.encoder(drive_rom, addr, true)),
+                0xe000 => Access::Value(self.top_byte(drive_rom, addr)),
+                _ => Access::Pass,
+            },
         }
     }
 
@@ -253,7 +298,7 @@ impl Speeder {
     pub fn write(&mut self, addr: u16, clk: u64, speed_changed: &mut bool) -> Access {
         match self.kind {
             SpeederKind::None => Access::Pass,
-            SpeederKind::ProfDosR4 => {
+            SpeederKind::ProfDosR3R4 => {
                 if (addr & 0x6800) == 0x6800 {
                     // Denise `profDosClockControl`.
                     self.auto_speed = false;
@@ -273,6 +318,15 @@ impl Speeder {
                 }
                 Access::Pass
             }
+            SpeederKind::DiskDemon => {
+                // Denise `cpuWrite`, `speeder == 16`: the control, and the write goes on
+                // to whatever else decodes the address.
+                if (addr & 0x6800) == 0x6800 {
+                    self.fallback = addr & 2 == 0;
+                    *speed_changed |= self.set_fast(addr & 4 != 0, clk);
+                }
+                Access::Pass
+            }
         }
     }
 
@@ -280,9 +334,9 @@ impl Speeder {
     pub fn peek(&self, drive_rom: &[u8; 0x8000], addr: u16) -> Option<u8> {
         match self.kind {
             SpeederKind::None => None,
-            SpeederKind::ProfDosR4 => match addr & 0xe000 {
+            SpeederKind::ProfDosR3R4 | SpeederKind::DiskDemon => match addr & 0xe000 {
                 0x6000 => Some(self.clone().encoder(drive_rom, addr, false)),
-                0xe000 => Some(self.rom_byte(drive_rom, 0x2000 | (addr & 0x1fff) as usize)),
+                0xe000 => Some(self.top_byte(drive_rom, addr)),
                 _ => None,
             },
         }
@@ -312,6 +366,7 @@ impl Speeder {
             fast: self.fast,
             open_fast: self.fast_cycles + if self.fast { clk.saturating_sub(self.seg_start) } else { 0 },
             half: self.half,
+            fallback: self.fallback,
         }
     }
 
@@ -320,6 +375,7 @@ impl Speeder {
         self.auto_speed = s.auto_speed;
         self.fast = s.fast;
         self.half = s.half;
+        self.fallback = s.fallback;
         // Everything owed comes back as one segment ending at `clk`.
         if s.fast {
             self.fast_cycles = 0;
@@ -335,9 +391,43 @@ impl Speeder {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_disk_demon_switches_bank_and_clock_on_its_own_decoding() {
+        let mut s = Speeder::default();
+        s.set_kind(SpeederKind::DiskDemon);
+        assert!(s.set_rom(Some(vec![0; PROFDOS_ROM_SIZE])).is_err(), "the Disk Demon ROM is 32 KiB");
+        let rom: Vec<u8> = (0..2 * PROFDOS_ROM_SIZE).map(|i| (i >> 8) as u8).collect();
+        s.set_rom(Some(rom)).unwrap();
+        let d = Box::new([0u8; 0x8000]);
+        let mut ch = false;
+        let top = |s: &mut Speeder, ch: &mut bool| match s.read(&d, 0xe123, 0, ch) { Access::Value(v) => v, _ => panic!() };
+        // Power-on: the fast bank, 1 MHz.
+        assert_eq!(top(&mut s, &mut ch), 0x21);
+        // $6806 (A1 and A2 set): the fast bank at 2 MHz — the R4 board would read 1 MHz.
+        assert!(matches!(s.write(0x6806, 10, &mut ch), Access::Pass));
+        assert!(s.is_fast() && ch);
+        assert_eq!(top(&mut s, &mut ch), 0x21);
+        // $6800: the fallback bank at 1 MHz; the encoder window moves with it.
+        s.write(0x6800, 20, &mut ch);
+        assert!(!s.is_fast());
+        assert_eq!(top(&mut s, &mut ch), 0x61);
+        assert!(matches!(s.read(&d, 0x6123, 30, &mut ch), Access::Value(0x41)));
+        // A checkpoint keeps the bank.
+        let st = s.state(40);
+        let mut r = Speeder::default();
+        r.set_kind(SpeederKind::DiskDemon);
+        r.restore_state(&st, 40);
+        assert_eq!(r.state(40), st);
+        // No automatic mode: an ordinary access leaves the clock alone.
+        s.write(0x6804, 50, &mut ch);
+        assert!(s.is_fast());
+        s.read(&d, 0xc000, 60, &mut ch);
+        assert!(s.is_fast());
+    }
+
     fn profdos() -> (Speeder, Box<[u8; 0x8000]>) {
         let mut s = Speeder::default();
-        s.set_kind(SpeederKind::ProfDosR4);
+        s.set_kind(SpeederKind::ProfDosR3R4);
         let rom: Vec<u8> = (0..PROFDOS_ROM_SIZE).map(|i| (i ^ (i >> 8)) as u8).collect();
         s.set_rom(Some(rom)).unwrap();
         (s, Box::new([0u8; 0x8000]))
@@ -404,15 +494,20 @@ mod tests {
         let st = s.state(107);
         assert_eq!(st.open_fast, 7);
         let mut t = Speeder::default();
-        t.set_kind(SpeederKind::ProfDosR4);
+        t.set_kind(SpeederKind::ProfDosR3R4);
         t.restore_state(&st, 107);
         assert_eq!(t.take_credit(109), s.take_credit(109));
     }
 
     #[test]
     fn names_parse() {
-        assert_eq!(SpeederKind::parse("ProfDOS-R4"), Some(SpeederKind::ProfDosR4));
+        assert_eq!(SpeederKind::parse("ProfDOS-R4"), Some(SpeederKind::ProfDosR3R4));
         assert_eq!(SpeederKind::parse("off"), Some(SpeederKind::None));
         assert_eq!(SpeederKind::parse("phantom"), None);
     }
+}
+
+/// "16384 or 32768".
+pub fn sizes_text(sizes: &[usize]) -> String {
+    sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" or ")
 }
