@@ -594,12 +594,16 @@ const VM_VERBS: &[&str] = &[
     "power", "reset", "run", "pause", "step", "mount", "eject", "umount", "folder", "load", "warp",
     "joystick", "joy", "window", "dump", "snapshot", "restore", "undump", "loadsnapshot", "ringdump", "ringload", "settings",
     "help", "quit", "exit",
+    // Fork: window and drive verbs.
+    "display", "shader", "pad", "parallel", "driveram", "speeder", "fastloader", "rom",
 ];
 
 /// VM verbs whose argument is a path — after `"/<verb> "`, Tab path-completes the last
 /// token (mirrors the PATH verbs in `engine::exec_line`).
 const VM_PATH_VERBS: &[&str] =
-    &["mount", "load", "run", "dump", "snapshot", "restore", "undump", "loadsnapshot", "ringdump", "ringload"];
+    &["mount", "load", "run", "dump", "snapshot", "restore", "undump", "loadsnapshot", "ringdump", "ringload",
+      // Fork: verbs whose last argument is a ROM or preset file.
+      "shader", "speeder", "fastloader", "rom"];
 
 /// FS (`!`) verbs — the filesystem namespace (mirrors `engine::FS_VERBS`, the monitor
 /// file shell verbs, re-prefixed with `!`).

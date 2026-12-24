@@ -800,22 +800,36 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /load <prg>          load a .prg into RAM (no run)
   /warp on|off         8× / real-time pacing (the model's frame rate)
   /joystick off|port1|port2   route WASD+Space to the joystick (off = type)
-  /pad                 gamepads: ports, button map (/pad help)
-  /shader              RetroArch .slangp shaders on the window (/shader help)
-  /parallel [unit] standard|off   user-port parallel cable (SpeedDOS, Dolphin DOS 2)
-  /driveram [unit] 8000|2000,4000,…|off   drive RAM expansion (8 KiB banks)
-  /speeder [unit] profdos-r4|none [rom]   drive speeder board (resets the drive)
-  /fastloader profdos <rom>|none   fast-loader cartridge in the expansion port (power-cycles)
-  /rom [kernal|drive [unit]] <file|default>   your own KERNAL / 1541 DOS (power-cycles)
-  /window              spawn the native emulator window
+  /window              open the emulator window
   /dump | /snapshot <path>   write a .c64re snapshot
   /restore | /undump | /loadsnapshot <path>   load a .c64re snapshot
   /ringdump <path>     write a .c64rering reverse-debug buffer
   /ringload <path>     load a .c64rering reverse-debug buffer
   /settings            read-only status (pacing/warp/joystick/disk/cart)
-  /display [help]      emulator window: renderer, sync (vrr/vsync/timer), scaling
   /help                this help
   /quit                exit
+
+  The emulator window:
+  /display [help]      renderer, sync (vrr/vsync/timer), scaling, aspect
+  /shader [help]       RetroArch .slangp shaders: load <preset>|off|params|param|reset|save
+  /pad [help]          gamepads: port per pad, button map, autofire
+
+  Drives and speeders (unit defaults to 8; a command alone shows the current setting):
+  /parallel [unit] standard|off           user-port parallel cable
+  /driveram [unit] 8000|2000,4000,…|off   drive RAM expansion, 8 KiB banks at $2000-$A000
+  /speeder [unit] profdos-r4|none [rom]   speeder board in the drive (resets the drive)
+  /fastloader profdos <rom>|none          fast-loader cartridge in the expansion port
+  /rom                                    show the KERNAL and drive ROMs in use
+  /rom kernal <file|default>              your own C64 KERNAL
+  /rom drive [unit] <file|default>        your own drive DOS
+  /fastloader and /rom power-cycle the C64. All of these stay set across power cycles.
+  Examples:
+    SpeedDOS:            /parallel standard   /rom kernal <kernal>   /rom drive <dos>
+    ProfDOS, user port:  /parallel standard   /driveram 4000   /rom drive <1541 dos>
+                         /speeder profdos-r4 <expanded_1541.rom>
+                         /rom kernal <kernal_userport_release_4.rom>
+    ProfDOS, cartridge:  as the user-port version, but instead of /rom kernal:
+                         /fastloader profdos <kernal_expansionport_release_3.rom>
 
   !-commands (the filesystem — the monitor file shell, re-prefixed):
   !pwd  !cd <dir>  !ls|!dir [dir]  !mkdir <dir>  !rmdir <dir>
