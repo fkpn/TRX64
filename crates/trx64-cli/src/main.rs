@@ -87,7 +87,8 @@ struct Cli {
     /// Fit a board in drive 8 (fork, P6): `profdos-r3r4` (Professional DOS R3/R4, RapiDOS
     /// Professional), `diskdemon`, `phantom`, `speeddos-expert` (the Expert Add-on ROM at
     /// $8000 over the SpeedDOS DOS in the drive ROM), `supercard-plus` (the copier board, also
-    /// in a 1570/1571) or `turbotrans` (the 512 KiB RAM disk, with `--fastloader turbotrans`);
+    /// in a 1570/1571), `turbotrans` (the 512 KiB RAM disk, with `--fastloader turbotrans`),
+    /// `prologic` or `prologic-classic` (Prologic DOS);
     /// with `--parallel-cable` and `--drive-ram`.
     /// Live: `/driveboard 8 <board> [rom]`.
     #[arg(long, value_name = "BOARD")]
@@ -95,14 +96,14 @@ struct Cli {
 
     /// The drive board's own ROM (Denise's "Expanded" slot): 16/32 KiB for Professional DOS,
     /// 32 KiB for the Disk Demon and the Phantom, 4/8/16 KiB for the SpeedDOS Expert Add-on,
-    /// 2/4/8 KiB for the SuperCard+, 32 KiB for the Turbo Trans.
+    /// 2/4/8 KiB for the SuperCard+, 32 KiB for the Turbo Trans, 16 KiB for Prologic DOS.
     #[arg(long, value_name = "FILE")]
     drive_board_rom: Option<PathBuf>,
 
     /// Plug a fast-loader cartridge into the expansion port (fork, P6): `profdos` (the
-    /// Professional DOS expansion-port version) or `turbotrans` (the C64 half of the Turbo
-    /// Trans), with `--fastloader-rom`. Its ROM stands in for the KERNAL.
-    /// Live: `/fastloader profdos|turbotrans <rom>|none`, `/fastloader button`.
+    /// Professional DOS expansion-port version), `turbotrans` (the C64 half of the Turbo
+    /// Trans) or `prologic` (Prologic DOS), with `--fastloader-rom`. Its ROM stands in for the
+    /// KERNAL. Live: `/fastloader profdos|turbotrans|prologic <rom>|none`, `/fastloader button`.
     #[arg(long, value_name = "KIND")]
     fastloader: Option<String>,
 

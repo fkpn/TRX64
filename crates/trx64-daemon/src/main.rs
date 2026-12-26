@@ -6866,7 +6866,7 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/speeder", p, format!("DRIVE {unit} SPEEDER"))
         }
-        // Fork, P6 — `fastloader [profdos|turbotrans|none] [<cartridge ROM>]`, `fastloader button`.
+        // Fork, P6 — `fastloader [profdos|turbotrans|prologic|none] [<cartridge ROM>]`, `fastloader button`.
         "fastloader" | "fastload" => {
             let mut toks = arg.split_whitespace();
             let mut p = json!({});
@@ -8355,7 +8355,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
 
         // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
         // `board` ("profdos-r3r4", "diskdemon", "phantom", "speeddos-expert", "supercard-plus",
-        // "turbotrans", "none") fits or
+        // "turbotrans", "prologic", "prologic-classic", "none") fits or
         // removes it; `rom` is the board's own ROM file (Denise's "expanded" firmware) or "default" for the
         // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
@@ -8595,7 +8595,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         }
 
         // Fork, P6 — a fast-loader cartridge in the expansion port (fastloader.rs, from
-        // Denise): `kind` "profdos" or "turbotrans" with `rom` its 8 KiB ROM file (it stands
+        // Denise): `kind` "profdos", "turbotrans" or "prologic" with `rom` its 8 KiB ROM file (it stands
         // in for the KERNAL), or "none" to pull it. Session configuration like `session/rom`;
         // setting it power-cycles the machine. `button: true` presses the cartridge's button
         // instead (Turbo Trans: drive 8's NMI, which swaps its RAM disks). Without `kind`: a

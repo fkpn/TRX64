@@ -9,11 +9,12 @@
 #   parallel   = "standard"              user-port parallel cable
 #   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
 #   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert" | "supercard-plus"
-#                | "turbotrans"
+#                | "turbotrans" | "prologic" | "prologic-classic"
 #   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
 #   drive      = file                    the drive DOS (Denise's 1541 slot)
 #   kernal     = file                    the C64 KERNAL...
-#   fastloader = "profdos" | "turbotrans" ...or, with this, the ROM of an expansion-port cartridge
+#   fastloader = "profdos" | "turbotrans" | "prologic"
+#                                        ...or, with this, the ROM of an expansion-port cartridge
 #
 # Naming: <family>[-<version>][-cart], lowercase. "-cart" marks the expansion-port version of
 # a product that also came for the user port.
@@ -167,11 +168,44 @@ fastloader = "turbotrans"
 # expanded   = "ProfessionalDOS/ProfessionalDOS v1/expanded_1541.rom"
 # kernal     = "ProfessionalDOS/ProfessionalDOS v1/kernal_userport.rom"
 
-# ── Prologic DOS: the board carries a PIA (Classic) or a 2 MHz switch (original) ─────────
-# [prologic]               driveboard = "prologic",         expanded = PrologicDOS/original/expanded_1541_v16.bin
-# [prologic-cart]          the same with fastloader = "prologic"
-# [prologic-classic]       driveboard = "prologic-classic", expanded = PrologicDOS/classic/expanded_1541.rom
-# [prologic-classic-cart]  the same with fastloader = "prologic"
+# ── Prologic DOS: a 2 MHz board with 8 KiB drive RAM at $8000 ─────────────────────────────
+# The original board takes the cable on VIA1 like the others; the Classic has a 6821 PIA that
+# takes it instead. Both have a user-port KERNAL and an expansion-port cartridge (a PIA at
+# $DE5C). expanded_1541_v15.bin is the older original-board ROM.
+
+[prologic]
+name       = "Prologic DOS 1.6 (user port)"
+parallel   = "standard"
+driveram   = "8000"
+driveboard = "prologic"
+expanded   = "PrologicDOS/original/expanded_1541_v16.bin"
+kernal     = "PrologicDOS/original/kernal_userport.rom"
+
+[prologic-cart]
+name       = "Prologic DOS 1.6 (expansion-port cartridge)"
+parallel   = "standard"
+driveram   = "8000"
+driveboard = "prologic"
+expanded   = "PrologicDOS/original/expanded_1541_v16.bin"
+kernal     = "PrologicDOS/original/kernal_expansionport.rom"
+fastloader = "prologic"
+
+[prologic-classic]
+name       = "Prologic DOS Classic (user port)"
+parallel   = "standard"
+driveram   = "8000"
+driveboard = "prologic-classic"
+expanded   = "PrologicDOS/classic/expanded_1541.rom"
+kernal     = "PrologicDOS/classic/kernal_userport.rom"
+
+[prologic-classic-cart]
+name       = "Prologic DOS Classic (expansion-port cartridge)"
+parallel   = "standard"
+driveram   = "8000"
+driveboard = "prologic-classic"
+expanded   = "PrologicDOS/classic/expanded_1541.rom"
+kernal     = "PrologicDOS/classic/kernal_expansionport.rom"
+fastloader = "prologic"
 
 # ── Expansion-port-only and others ──────────────────────────────────────────────────────
 # [stardos]      fastloader = "stardos"

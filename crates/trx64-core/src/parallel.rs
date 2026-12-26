@@ -68,11 +68,13 @@ pub struct ParallelCable {
     pub others: u8,
     /// FLAG2 falling edges this drive raised since the C64 side last took them.
     pub flags: u32,
+    /// The drive's end is a board's PIA port B (Prologic DOS Classic), not VIA1 port A.
+    pub pia: bool,
 }
 
 impl Default for ParallelCable {
     fn default() -> Self {
-        ParallelCable { kind: ParallelCableKind::None, drive_value: 0xff, cpu_value: 0xff, others: 0xff, flags: 0 }
+        ParallelCable { kind: ParallelCableKind::None, drive_value: 0xff, cpu_value: 0xff, others: 0xff, flags: 0, pia: false }
     }
 }
 
@@ -80,6 +82,12 @@ impl ParallelCable {
     #[inline]
     pub fn connected(&self) -> bool {
         self.kind != ParallelCableKind::None
+    }
+
+    /// The cable ends at VIA1 port A (plugged in, and no board PIA takes it).
+    #[inline]
+    pub fn via_end(&self) -> bool {
+        self.connected() && !self.pia
     }
 
     /// `parallel_cable_value` — the wired-AND of the C64 and every cabled drive.

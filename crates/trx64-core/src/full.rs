@@ -668,7 +668,7 @@ impl<'a> FullBus<'a> {
             // no longer what this range READS.
             _ => {
                 // Fork, P6 — a fast-loader cartridge's VIA answers IO2 (fastloader.rs).
-                if addr >= 0xdf00 && self.fastloader.is_some() {
+                if self.fastloader.as_ref().is_some_and(|f| f.decodes(addr)) {
                     return self.fastloader_access(addr, None);
                 }
                 if (0xde00..=0xdfff).contains(&addr) {
@@ -871,7 +871,7 @@ impl<'a> FullBus<'a> {
             // reconfig. A non-consumed write (or no cart) falls to the io shadow
             // (already stored at the top of io_write) — byte-identical to no-cart.
             _ => {
-                if addr >= 0xdf00 && self.fastloader.is_some() {
+                if self.fastloader.as_ref().is_some_and(|f| f.decodes(addr)) {
                     self.fastloader_access(addr, Some(value));
                 }
                 if (0xde00..=0xdfff).contains(&addr) {

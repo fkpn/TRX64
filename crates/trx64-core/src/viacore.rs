@@ -2524,7 +2524,7 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
     // hands a link.
     fn store_pra(&mut self, ctx: &mut ViaContext, byte: u8, oldpa: u8, addr: usize) {
         if self.board.is_none() {
-            if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.connected()) {
+            if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.via_end()) {
                 p.drive_write(byte, crate::parallel::via1_pra_handshake(addr, ctx.via[VIA_PCR]));
             }
         }
@@ -2550,7 +2550,7 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
         // via1d1541.c:118-126 — a cabled 1541 puts its port-A output back on the cable
         // (`parallel_cable_drive_write(..., PARALLEL_WRITE, number)`, no handshake).
         if self.board.is_none() {
-            if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.connected()) {
+            if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.via_end()) {
                 p.drive_write(byte, false);
             }
         }
@@ -2650,7 +2650,7 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
         // (VICE does not mix in the port-A latch), with FLAG raised on a handshake access
         // (`handshake = !peek && addr == VIA_PRA && (PCR & 0xe) == 0xa`; a peek never
         // reaches this hook — `viacore_peek_no_hooks`).
-        if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.connected()) {
+        if let Some(p) = self.parallel.as_deref_mut().filter(|p| p.via_end()) {
             let hs = crate::parallel::via1_pra_handshake(addr, ctx.via[VIA_PCR]);
             return Some(p.drive_read(hs));
         }

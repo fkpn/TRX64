@@ -29,6 +29,14 @@
 //! handshake is a CA1 falling edge on the cartridge VIA. Its button pulls drive 8's NMI
 //! ([`crate::Machine::fastloader_button`]), which the Turbo Trans DOS takes as "swap the
 //! RAM disks".
+//!
+//! # Prologic DOS (Denise `CartridgeIdPrologicDos`)
+//!
+//! The expansion-port version of Prologic DOS: a 6821 PIA (pia.rs) at IO1, answering only
+//! `$DE5C` (port A, data or DDR) and `$DE5D` (CRA). The cable is on its port A: CA2 going low
+//! (a pulse or strobe on a port-A read) strobes the drive — VIA1's CB1 on the original board,
+//! the board PIA's CB1 on the Classic — and the drive's strobe is a CA1 falling edge. The
+//! same KERNAL swap as the others.
 
 use crate::viacore::{self, ViaBackend, ViaContext, VIA_DDRA, VIA_DDRB, VIA_PRA, VIA_PRB};
 
@@ -41,6 +49,9 @@ pub enum FastloaderKind {
     /// Turbo Trans: the cable on port A, a button on drive 8's NMI.
     #[serde(rename = "turbotrans")]
     TurboTrans,
+    /// Prologic DOS: a PIA at `$DE5C`, the cable on port A.
+    #[serde(rename = "prologic")]
+    Prologic,
 }
 
 impl FastloaderKind {
@@ -48,6 +59,16 @@ impl FastloaderKind {
         match self {
             FastloaderKind::ProfDos => "profdos",
             FastloaderKind::TurboTrans => "turbotrans",
+            FastloaderKind::Prologic => "prologic",
+        }
+    }
+
+    /// The cartridge answers this IO address: IO2 for the VIA cartridges, `$DE5C`/`$DE5D`
+    /// for the Prologic PIA.
+    pub fn decodes(self, addr: u16) -> bool {
+        match self {
+            FastloaderKind::Prologic => addr & 0xff00 == 0xde00 && matches!(addr & 0xff, 0x5c | 0x5d),
+            _ => addr & 0xff00 == 0xdf00,
         }
     }
 
@@ -57,7 +78,7 @@ impl FastloaderKind {
     }
 
     /// Every cartridge name, for messages.
-    pub const NAMES: &'static str = "profdos | turbotrans | none";
+    pub const NAMES: &'static str = "profdos | turbotrans | prologic | none";
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
@@ -65,6 +86,7 @@ impl FastloaderKind {
                 Some(FastloaderKind::ProfDos)
             }
             "turbotrans" | "turbo-trans" | "tt" => Some(FastloaderKind::TurboTrans),
+            "prologic" | "prologic-dos" | "prologicdos" => Some(FastloaderKind::Prologic),
             _ => None,
         }
     }
@@ -120,11 +142,35 @@ impl ViaBackend for CartViaBackend<'_> {
     }
 }
 
+/// The Prologic cartridge's PIA as wired: port A is the cable, CA2's fall the strobe.
+struct CartPiaPorts<'a> {
+    drives: u8,
+    ca2_fell: &'a mut bool,
+}
+
+impl crate::pia::PiaPorts for CartPiaPorts<'_> {
+    fn read_port(&mut self, pia: &crate::pia::Pia, b: bool) -> u8 {
+        if b {
+            pia.iob
+        } else {
+            pia.ioa & self.drives
+        }
+    }
+
+    fn ca2_out(&mut self, high: bool) {
+        if !high {
+            *self.ca2_fell = true;
+        }
+    }
+}
+
 /// A fast-loader cartridge in the expansion port.
 #[derive(Clone)]
 pub struct FastloaderCart {
     pub kind: FastloaderKind,
     via: ViaContext,
+    /// The Prologic cartridge's PIA (unused by the VIA cartridges).
+    pia: crate::pia::Pia,
     /// The cable port's C2 line (CB2, or CA2 on a Turbo Trans) as the VIA last drove it
     /// (high at reset).
     cb2: u32,
@@ -148,7 +194,7 @@ impl FastloaderCart {
         via.irq_line = 0;
         via.int_num = 0;
         viacore::viacore_init(&mut via);
-        let mut c = Self { kind, via, cb2: 1, cb2_fell: false, saved_kernal, rom_name };
+        let mut c = Self { kind, via, pia: crate::pia::Pia::default(), cb2: 1, cb2_fell: false, saved_kernal, rom_name };
         c.reset(clk);
         c
     }
@@ -159,11 +205,26 @@ impl FastloaderCart {
         f(&mut self.via, &mut b)
     }
 
+    fn with_pia<R>(&mut self, drives: u8, f: impl FnOnce(&mut crate::pia::Pia, &mut CartPiaPorts) -> R) -> R {
+        let mut p = CartPiaPorts { drives, ca2_fell: &mut self.cb2_fell };
+        f(&mut self.pia, &mut p)
+    }
+
+    fn is_pia(&self) -> bool {
+        self.kind == FastloaderKind::Prologic
+    }
+
+    /// The cartridge answers this IO address.
+    pub fn decodes(&self, addr: u16) -> bool {
+        self.kind.decodes(addr)
+    }
+
     /// The expansion port's RESET (C64 power-on, reset): the VIA through its reset.
     pub fn reset(&mut self, clk: u64) {
         self.via.clk = clk;
         self.cb2 = 1;
         self.cb2_fell = false;
+        self.pia.reset();
         self.with_backend(0xff, |ctx, b| viacore::viacore_reset(ctx, b));
     }
 
@@ -175,23 +236,35 @@ impl FastloaderCart {
 
     /// A CPU read of IO2. `drives` is the cable's drive side now.
     pub fn read(&mut self, addr: u16, clk: u64, drives: u8) -> u8 {
+        if self.is_pia() {
+            return self.with_pia(drives, |p, o| p.read((addr & 1) as u8, o));
+        }
         self.sync(clk, drives);
         self.with_backend(drives, |ctx, b| viacore::viacore_read(ctx, b, addr & 0x0f))
     }
 
     /// A CPU write to IO2.
     pub fn write(&mut self, addr: u16, value: u8, clk: u64, drives: u8) {
+        if self.is_pia() {
+            return self.with_pia(drives, |p, o| p.write((addr & 1) as u8, value, o));
+        }
         self.sync(clk, drives);
         self.with_backend(drives, |ctx, b| viacore::viacore_store(ctx, b, addr & 0x0f, value));
     }
 
     /// The monitor's view of a register: no side effects.
     pub fn peek(&self, addr: u16) -> u8 {
+        if self.is_pia() {
+            return self.pia.peek((addr & 1) as u8, &mut crate::pia::NoPorts);
+        }
         viacore::viacore_peek_no_hooks(&self.via, addr & 0x0f)
     }
 
     /// What the cartridge puts on the cable: the cable port's outputs, inputs high.
     pub fn cable_out(&self) -> u8 {
+        if self.is_pia() {
+            return self.pia.ioa;
+        }
         let (pr, ddr) = if self.kind.cable_on_port_a() { (VIA_PRA, VIA_DDRA) } else { (VIA_PRB, VIA_DDRB) };
         self.via.via[pr] | !self.via.via[ddr]
     }
@@ -204,6 +277,9 @@ impl FastloaderCart {
     /// A drive's `$1801` handshake reached the cartridge: CB1 (CA1 on a Turbo Trans) falls
     /// at `clk`.
     pub fn drive_strobe(&mut self, clk: u64, drives: u8) {
+        if self.is_pia() {
+            return self.with_pia(drives, |p, o| p.ca1_in(false, o));
+        }
         self.sync(clk, drives);
         let line = if self.kind.cable_on_port_a() { viacore::VIA_SIG_CA1 } else { viacore::VIA_SIG_CB1 };
         self.with_backend(drives, |ctx, b| viacore::viacore_signal(ctx, b, line, viacore::VIA_SIG_FALL));
@@ -211,6 +287,9 @@ impl FastloaderCart {
 
     /// The VIA's state for a checkpoint (a VICE-format VIA module).
     pub fn snapshot(&mut self, clk: u64) -> Vec<u8> {
+        if self.is_pia() {
+            return serde_json::to_vec(&self.pia).unwrap_or_default();
+        }
         self.sync(clk, 0xff);
         let mut s = crate::vice_snapshot_stream::SnapshotT::create_in_memory();
         self.with_backend(0xff, |ctx, b| viacore::viacore_snapshot_write_module(ctx, b, &mut s));
@@ -221,6 +300,11 @@ impl FastloaderCart {
 
     /// Put the VIA back from [`Self::snapshot`].
     pub fn restore(&mut self, blob: &[u8], clk: u64) -> Result<(), String> {
+        if self.is_pia() {
+            self.pia = serde_json::from_slice(blob).map_err(|e| format!("fastloader: the cartridge PIA did not restore: {e}"))?;
+            self.cb2_fell = false;
+            return Ok(());
+        }
         let (body, cb2) = blob.split_at(blob.len().saturating_sub(1));
         self.via.clk = clk;
         let mut s = crate::vice_snapshot_stream::SnapshotT::open_in_memory(body);

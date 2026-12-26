@@ -146,6 +146,53 @@ fn the_turbo_trans_cable_runs_on_port_a() {
     assert!(!(0x030F..=0x0311).contains(&pc) || m.drive8.core.reg_sp != sp, "the drive took the NMI (pc ${pc:04X})");
 }
 
+/// The Prologic cartridge: a PIA at $DE5C/$DE5D with the cable on port A. The drive's
+/// strobe sets CA1's flag; a port-A read in pulse mode strobes the drive's VIA1 CB1.
+#[test]
+fn the_prologic_cartridge_pia_sits_at_de5c() {
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    let kernal = m.kernal_rom.to_vec();
+    m.attach_fastloader(FastloaderKind::Prologic, &kernal, "stock").expect("the cartridge");
+    m.cold_reset();
+    m.drive8.set_parallel_cable(ParallelCableKind::Standard);
+    run(&mut m, 2_500_000);
+    let drive = [
+        0xA9, 0x0A, 0x8D, 0x0C, 0x18, // LDA #$0A STA $180C  PCR: CA2 pulse, CB1 falling
+        0xA9, 0xFF, 0x8D, 0x03, 0x18, // LDA #$FF STA $1803  DDRA out
+        0xA9, 0x3C, 0x8D, 0x01, 0x18, // LDA #$3C STA $1801  data + handshake → cart CA1
+        0x4C, 0x0F, 0x03, //             JMP $030F
+    ];
+    for (i, b) in drive.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x5C, 0xDE, // LDA #$00 STA $DE5C  DDRA in (CRA bit 2 clear)
+        0xA9, 0x2C, 0x8D, 0x5D, 0xDE, // LDA #$2C STA $DE5D  CRA: CA2 pulse, data, CA1 falling
+        // C00B
+        0xAD, 0x5D, 0xDE, //             LDA $DE5D
+        0x29, 0x80, //                   AND #$80     (CA1 flag)
+        0xF0, 0xF9, //                   BEQ $C00B
+        0xAD, 0x5C, 0xDE, //             LDA $DE5C    (clears it, pulses CA2)
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x1A, 0xC0, //             JMP *
+    ];
+    m.poke(DONE, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    run(&mut m, 100_000);
+    assert_eq!(m.read_full(DONE), 1, "the C64 saw the drive's strobe on the PIA's CA1");
+    assert_eq!(m.read_full(0xC0FE), 0x3C, "and read the drive's byte on port A");
+    assert_ne!(m.drive8.drive_peek(0x180D) & 0x10, 0, "the CA2 pulse fell on the drive's VIA1 CB1");
+    let f = m.fastloader.as_ref().unwrap();
+    assert!(f.decodes(0xDE5C) && f.decodes(0xDE5D) && !f.decodes(0xDE5E) && !f.decodes(0xDF00));
+}
+
 #[test]
 fn only_the_turbo_trans_has_a_button() {
     let mut m = Machine::new();

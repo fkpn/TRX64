@@ -237,6 +237,102 @@ fn the_turbotrans_board_pages_its_ram_and_rides_a_checkpoint() {
     assert_eq!(m2.drive8.drive_peek(0xc000), 0x10);
 }
 
+/// Load `prog` at $0300 in drive 8 and run it (I set) until it sits at `stop`.
+fn drive_run(m: &mut Machine, prog: &[u8], stop: u16) {
+    for (i, b) in prog.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    run(m, 2_000);
+    assert_eq!(m.drive8.core.reg_pc, stop, "the drive program ran");
+}
+
+#[test]
+fn the_prologic_boards_map_their_rom_and_switch_40_tracks() {
+    // A ROM whose bytes tell the offset apart and have bits 5 and 7 differ.
+    let rom: Vec<u8> = (0..0x4000usize).map(|i| ((i >> 8) as u8) ^ 0x20).collect();
+    let swap = |v: u8| (v & !0xa0) | ((v & 0x20) << 2) | ((v & 0x80) >> 2);
+    let Some(dir) = rom_dir() else { return };
+    for kind in [SpeederKind::Prologic, SpeederKind::PrologicClassic] {
+        let mut m = Machine::new();
+        m.boot_from_dir(&dir).expect("boot ROMs");
+        run(&mut m, 2_500_000);
+        let stock_c000 = m.drive8.drive_peek(0xc000);
+        m.drive8.set_speeder(kind).unwrap();
+        assert!(m.drive8.set_speeder_rom(Some(vec![0; 0x8000])).is_err(), "the ROM is 16 KiB");
+        m.drive8.set_speeder_rom(Some(rom.clone())).unwrap();
+        let fix = |v: u8| if kind == SpeederKind::Prologic { swap(v) } else { v };
+        assert_eq!(m.drive8.drive_peek(0xa123), fix(rom[0x0123]), "{kind:?} $A000");
+        assert_eq!(m.drive8.drive_peek(0xb7ff), fix(rom[0x17ff]));
+        assert_eq!(m.drive8.drive_peek(0xe456), fix(rom[0x2456]));
+        assert_eq!(m.drive8.drive_peek(0xf900), fix(rom[0x3900]), "top page, 35 tracks");
+        assert_eq!(m.drive8.drive_peek(0xc000), stock_c000, "the DOS's $C000 stays");
+        // 40-track mode: the top page comes from $1800.
+        let prog: &[u8] = if kind == SpeederKind::Prologic {
+            &[0x8D, 0x20, 0xB0, 0x4C, 0x03, 0x03] // STA $B020 (A5 set); JMP *
+        } else {
+            &[0xA9, 0x00, 0x8D, 0x04, 0xB8, 0x4C, 0x05, 0x03] // LDA #0 STA $B804; JMP *
+        };
+        let stop = 0x0300 + prog.len() as u16 - 3;
+        drive_run(&mut m, prog, stop);
+        assert_eq!(m.drive8.drive_peek(0xf900), fix(rom[0x1900]), "{kind:?} 40-track top page");
+        // The part round-trips through a checkpoint.
+        let blob = trx64_core::drive_snapshot::capture_drive1541(&mut m.drive8.clone());
+        let cp = capture_runtime_checkpoint(&m, "", "", Some(&blob), None, None, None);
+        let mut m2 = Machine::new();
+        m2.boot_from_dir(&dir).expect("boot ROMs");
+        m2.drive8.set_speeder(kind).unwrap();
+        m2.drive8.set_speeder_rom(Some(rom.clone())).unwrap();
+        restore_runtime_checkpoint(&mut m2, &cp).expect("restore");
+        assert_eq!(m2.drive8.drive_peek(0xf900), fix(rom[0x1900]), "40-track mode restored");
+    }
+}
+
+#[test]
+fn the_prologic_classic_pia_carries_the_cable_and_its_strobes() {
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    run(&mut m, 2_500_000);
+    m.drive8.set_parallel_cable(trx64_core::parallel::ParallelCableKind::Standard);
+    m.drive8.set_speeder(SpeederKind::PrologicClassic).unwrap();
+    m.drive8.set_speeder_rom(Some(vec![0xea; 0x4000])).unwrap();
+    // The drive: PIA port B out = $3C with the CB2 pulse (CRB = $2C after DDRB = $FF);
+    // the clock register to 2 MHz ($B800 bit 0 clear) and read back.
+    let prog = [
+        0xA9, 0xFF, 0x8D, 0x08, 0xB8, // LDA #$FF STA $B808  DDRB (CRB bit 2 clear)
+        0xA9, 0x2C, 0x8D, 0x0C, 0xB8, // LDA #$2C STA $B80C  CRB: CB2 pulse, data, CB1 falling
+        0xA9, 0x3C, 0x8D, 0x08, 0xB8, // LDA #$3C STA $B808  data + CB2 pulse → C64 FLAG
+        0xA9, 0xFE, 0x8D, 0x00, 0xB8, // LDA #$FE STA $B800  2 MHz
+        0xAD, 0x00, 0xB8, 0x85, 0x10, // LDA $B800 STA $10
+        0x4C, 0x19, 0x03, //             JMP *
+    ];
+    // The C64: wait for FLAG (the PIA's CB2 pulse), read port B (its PC2 pulse is the
+    // PIA's CB1), keep the byte.
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x03, 0xDD, // LDA #$00 STA $DD03  DDRB in
+        0xAD, 0x0D, 0xDD, //             C006: LDA $DD0D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $C006
+        0xAD, 0x01, 0xDD, //             LDA $DD01
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x16, 0xC0, //             JMP *
+    ];
+    m.poke(0xC0FF, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    drive_run(&mut m, &prog, 0x0319);
+    run(&mut m, 2_000);
+    assert_eq!(m.drive8.drive_ram_read(0x10), 0xfe, "the clock register reads back");
+    assert_eq!(m.drive8.drive_peek(0xb800), 0xfe);
+    assert_eq!(m.read_full(0xC0FF), 1, "the CB2 pulse reached the C64's FLAG");
+    assert_eq!(m.read_full(0xC0FE), 0x3c, "and the PIA's port B is on the cable");
+    assert_ne!(m.drive8.drive_peek(0xb80c) & 0x80, 0, "PC2 fell on the PIA's CB1");
+}
+
 #[test]
 fn the_supercard_rom_sits_at_1000_in_a_1541_and_a_1571() {
     use trx64_core::drive::Board;

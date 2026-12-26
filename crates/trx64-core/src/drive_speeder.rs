@@ -77,6 +77,27 @@
 //! drive ROM even over that bank. The board powers on with its ROM on, the RAM window off,
 //! page 0 and the RAM cleared.
 //!
+//! # Prologic DOS (Denise `speeder == 11`) and Prologic DOS Classic (`speeder == 10`)
+//!
+//! Both boards carry a 16 KiB ROM and the same map, read before the RAM expansion:
+//!
+//! | CPU address     | read                                                             |
+//! |-----------------|------------------------------------------------------------------|
+//! | `$A000-$B7FF`   | board ROM `$0000-$17FF`                                          |
+//! | `$E000-$F7FF`   | board ROM `$2000-$37FF`                                          |
+//! | `$F800-$FFFF`   | board ROM `$3800-$3FFF`, or `$1800-$1FFF` in 40-track mode       |
+//! | everything else | the stock map (`$8000-$9FFF`, `$B800-$DFFF` the drive ROM)       |
+//!
+//! * **Prologic (the original board)** has data lines D5 and D7 of its ROM swapped, which
+//!   the read undoes. A write to `$A000-$AFFF` sets the clock (`A5` set: 2 MHz), one to
+//!   `$B000-$BFFF` the 40-track mode (`A5` set). The writes go on to the RAM expansion. Its
+//!   cable is the standard one on VIA1 port A.
+//! * **Prologic Classic** decodes `$B800-$B80F` in four registers of four bytes:
+//!   `$B800` the clock (write: bit 0 clear → 2 MHz; read: the value written), `$B804`
+//!   (write) the 40-track mode (bit 3 clear → on), `$B808`/`$B80C` a 6821 PIA's port B and
+//!   CRB (pia.rs). The cable ends at that PIA's port B instead of VIA1: CB2 going low
+//!   strobes the C64, the C64's strobe is a CB1 falling edge.
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -130,6 +151,14 @@ pub enum SpeederKind {
     /// `turbotrans` expansion-port cartridge on the C64.
     #[serde(rename = "turbotrans")]
     TurboTrans,
+    /// Prologic DOS, the original board (Denise speeder 11): 16 KiB ROM with D5/D7 swapped,
+    /// 2 MHz and 40-track switches on address lines.
+    #[serde(rename = "prologic")]
+    Prologic,
+    /// Prologic DOS Classic (Denise speeder 10): 16 KiB ROM, control registers and a 6821
+    /// PIA at `$B800`, the cable on the PIA's port B.
+    #[serde(rename = "prologic-classic")]
+    PrologicClassic,
 }
 
 impl SpeederKind {
@@ -142,6 +171,8 @@ impl SpeederKind {
             SpeederKind::SpeedDosExpert => "speeddos-expert",
             SpeederKind::SuperCardPlus => "supercard-plus",
             SpeederKind::TurboTrans => "turbotrans",
+            SpeederKind::Prologic => "prologic",
+            SpeederKind::PrologicClassic => "prologic-classic",
         }
     }
 
@@ -158,6 +189,8 @@ impl SpeederKind {
                 Some(SpeederKind::SuperCardPlus)
             }
             "turbotrans" | "turbo-trans" | "tt" => Some(SpeederKind::TurboTrans),
+            "prologic" | "prologic-dos" | "prologic-original" | "prologicdos" => Some(SpeederKind::Prologic),
+            "prologic-classic" | "prologic-dos-classic" | "prologicclassic" => Some(SpeederKind::PrologicClassic),
             _ => None,
         }
     }
@@ -172,11 +205,12 @@ impl SpeederKind {
             SpeederKind::SpeedDosExpert => &[0x1000, 0x2000, 0x4000, 0x8000],
             SpeederKind::SuperCardPlus => &[0x800, 0x1000, 0x2000],
             SpeederKind::TurboTrans => &[0x8000],
+            SpeederKind::Prologic | SpeederKind::PrologicClassic => &[PROFDOS_ROM_SIZE],
         }
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | prologic | prologic-classic | none";
 
     /// The drives a board fits: every board a 1541; the SuperCard+ a 1570/1571 too.
     pub fn fits_1571(self) -> bool {
@@ -204,6 +238,15 @@ pub struct SpeederState {
     /// Turbo Trans: the RAM page in the windows (Denise `turboTransPage`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tt_page: u8,
+    /// Prologic: the clock register (Classic: the byte written to `$B800`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pl_clock: u8,
+    /// Prologic: 40-track mode (the top ROM page switched).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pl_40: bool,
+    /// Prologic Classic: the board's PIA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pia: Option<crate::pia::Pia>,
 }
 
 fn is_zero(v: &u8) -> bool {
@@ -248,6 +291,12 @@ pub struct Speeder {
     /// Turbo Trans: the 512 KiB RAM disk, while that board is fitted. Shared until written,
     /// so a cloned machine does not copy it.
     tt_ram: Option<Arc<Vec<u8>>>,
+    /// Prologic: the clock register.
+    pl_clock: u8,
+    /// Prologic: 40-track mode.
+    pl_40: bool,
+    /// Prologic Classic: the board's 6821 PIA.
+    pub(crate) pia: crate::pia::Pia,
 }
 
 /// What a bus access does once the board has seen it.
@@ -315,6 +364,70 @@ impl Speeder {
         // Board ROM on, RAM window off, page 0 (only a Turbo Trans has the switches).
         self.tt_visible = (self.kind == SpeederKind::TurboTrans) as u8;
         self.tt_page = 0;
+        self.pl_clock = 0;
+        self.pl_40 = false;
+        self.pia.reset();
+    }
+
+    /// The Prologic boards' ROM windows (the original's D5/D7 swap undone).
+    #[inline]
+    fn prologic_rom(&self, drive_rom: &[u8; 0x8000], addr: u16) -> Option<u8> {
+        let off = if (addr & 0xf000) == 0xa000 || (addr & 0xf800) == 0xb000 {
+            (addr & 0x1fff) as usize
+        } else if (addr & 0xf000) == 0xe000 || (addr & 0xf800) == 0xf000 {
+            0x2000 | (addr & 0x1fff) as usize
+        } else if (addr & 0xf800) == 0xf800 {
+            (if self.pl_40 { 0x1800 } else { 0x3800 }) + (addr & 0x7ff) as usize
+        } else {
+            return None;
+        };
+        let v = self.rom_byte(drive_rom, off);
+        Some(if self.kind == SpeederKind::Prologic { (v & !0xa0) | ((v & 0x20) << 2) | ((v & 0x80) >> 2) } else { v })
+    }
+
+    /// Prologic Classic: a CPU read in `$B800-$B80F` (the clock register, or the PIA on
+    /// `cable`). `None`: the stock map decides. `peek`: no side effects.
+    pub(crate) fn classic_io_read(&mut self, addr: u16, cable: &mut crate::parallel::ParallelCable, peek: bool) -> Option<u8> {
+        if self.kind != SpeederKind::PrologicClassic || addr & 0xfff0 != 0xb800 {
+            return None;
+        }
+        let reg = ((addr >> 2) & 3) as u8;
+        let mut ports = ClassicPorts { cable };
+        match reg {
+            0 => Some(self.pl_clock),
+            1 => None,
+            _ if peek => Some(self.pia.peek(reg, &mut ports)),
+            _ => Some(self.pia.read(reg, &mut ports)),
+        }
+    }
+
+    /// Prologic Classic: a CPU write in `$B800-$B80F`. `true`: the board took it.
+    pub(crate) fn classic_io_write(
+        &mut self,
+        addr: u16,
+        val: u8,
+        cable: &mut crate::parallel::ParallelCable,
+        clk: u64,
+        speed_changed: &mut bool,
+    ) -> bool {
+        if self.kind != SpeederKind::PrologicClassic || addr & 0xfff0 != 0xb800 {
+            return false;
+        }
+        let reg = ((addr >> 2) & 3) as u8;
+        match reg {
+            0 => {
+                self.pl_clock = val;
+                *speed_changed |= self.set_fast(val & 1 == 0, clk);
+            }
+            1 => self.pl_40 = val & 8 == 0,
+            _ => self.pia.write(reg, val, &mut ClassicPorts { cable }),
+        }
+        true
+    }
+
+    /// The C64's strobe reached a Prologic Classic: CB1 falls on the board's PIA.
+    pub(crate) fn classic_cb1_fall(&mut self, cable: &mut crate::parallel::ParallelCable) {
+        self.pia.cb1_in(false, &mut ClassicPorts { cable });
     }
 
     /// Power-on: the Turbo Trans RAM disk comes up cleared (Denise `Drive::power`).
@@ -512,6 +625,10 @@ impl Speeder {
                 Some(v) => Access::Value(v),
                 None => Access::Pass,
             },
+            SpeederKind::Prologic | SpeederKind::PrologicClassic => match self.prologic_rom(drive_rom, addr) {
+                Some(v) => Access::Value(v),
+                None => Access::Pass,
+            },
             // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
             // The Expert ROM sits under the RAM expansion ([`Self::low_rom`]).
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
@@ -578,6 +695,20 @@ impl Speeder {
                 Access::Pass
             }
             SpeederKind::TurboTrans => self.tt_write(addr, val),
+            // Denise `prologicControl`; the write goes on (to a RAM bank there).
+            SpeederKind::Prologic => {
+                match addr & 0xf000 {
+                    0xa000 => {
+                        self.pl_clock = (addr & 0x20 != 0) as u8;
+                        *speed_changed |= self.set_fast(addr & 0x20 != 0, clk);
+                    }
+                    0xb000 => self.pl_40 = addr & 0x20 != 0,
+                    _ => {}
+                }
+                Access::Pass
+            }
+            // `$B800` goes to [`Self::classic_io_write`] first.
+            SpeederKind::PrologicClassic => Access::Pass,
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
         }
     }
@@ -592,6 +723,7 @@ impl Speeder {
                 _ => None,
             },
             SpeederKind::TurboTrans => self.tt_read(drive_rom, addr),
+            SpeederKind::Prologic | SpeederKind::PrologicClassic => self.prologic_rom(drive_rom, addr),
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => None,
         }
     }
@@ -623,6 +755,9 @@ impl Speeder {
             fallback: self.fallback,
             tt_visible: self.tt_visible,
             tt_page: self.tt_page,
+            pl_clock: self.pl_clock,
+            pl_40: self.pl_40,
+            pia: (self.kind == SpeederKind::PrologicClassic).then_some(self.pia),
         }
     }
 
@@ -634,6 +769,9 @@ impl Speeder {
         self.fallback = s.fallback;
         self.tt_visible = s.tt_visible;
         self.tt_page = s.tt_page;
+        self.pl_clock = s.pl_clock;
+        self.pl_40 = s.pl_40;
+        self.pia = s.pia.unwrap_or_default();
         // Everything owed comes back as one segment ending at `clk`.
         if s.fast {
             self.fast_cycles = 0;
@@ -768,6 +906,37 @@ mod tests {
         assert_eq!(SpeederKind::parse("super card plus"), Some(SpeederKind::SuperCardPlus));
         assert_eq!(SpeederKind::parse("Turbo Trans"), Some(SpeederKind::TurboTrans));
         assert_eq!(SpeederKind::parse("warp9"), None);
+    }
+}
+
+/// The Prologic Classic's PIA as the board wires it: port B is the cable, CB2's fall is the
+/// strobe to the C64; port A is not connected.
+struct ClassicPorts<'a> {
+    cable: &'a mut crate::parallel::ParallelCable,
+}
+
+impl crate::pia::PiaPorts for ClassicPorts<'_> {
+    fn read_port(&mut self, pia: &crate::pia::Pia, b: bool) -> u8 {
+        if !b {
+            return pia.ioa;
+        }
+        if self.cable.connected() {
+            self.cable.value()
+        } else {
+            pia.iob
+        }
+    }
+
+    fn write_port(&mut self, b: bool, value: u8) {
+        if b {
+            self.cable.drive_value = value;
+        }
+    }
+
+    fn cb2_out(&mut self, high: bool) {
+        if !high && self.cable.connected() {
+            self.cable.flags = self.cable.flags.saturating_add(1);
+        }
     }
 }
 

@@ -553,6 +553,11 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
             }
         }
         if self.speeder.fitted() {
+            // Prologic Classic: its registers and PIA at $B800, the cable on the PIA.
+            if let Some(v) = self.speeder.classic_io_read(addr, self.parallel, false) {
+                *self.cpu_last_data = v;
+                return v;
+            }
             let clk = self.clk();
             let mut changed = false;
             let r = self.speeder.read(self.rom, addr, clk, &mut changed);
@@ -647,6 +652,12 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         if self.speeder.fitted() {
             let clk = self.clk();
             let mut changed = false;
+            if self.speeder.classic_io_write(addr, val, self.parallel, clk, &mut changed) {
+                if changed {
+                    self.speed_switched(clk);
+                }
+                return;
+            }
             let r = self.speeder.write(addr, val, clk, &mut changed);
             if changed {
                 self.speed_switched(clk);
@@ -1908,7 +1919,18 @@ impl Drive1541 {
     pub fn set_parallel_cable(&mut self, kind: crate::parallel::ParallelCableKind) {
         self.parallel.kind = kind;
         self.parallel.flags = 0;
-        self.parallel.drive_value = (self.via1.via[viacore::VIA_PRA] | !self.via1.via[viacore::VIA_DDRA]) & 0xff;
+        self.sync_parallel_end();
+    }
+
+    /// Where the cable ends in this drive — VIA1 port A, or a Prologic Classic's PIA port
+    /// B — and what that end drives now.
+    fn sync_parallel_end(&mut self) {
+        self.parallel.pia = self.speeder.kind == crate::drive_speeder::SpeederKind::PrologicClassic;
+        self.parallel.drive_value = if self.parallel.pia {
+            self.speeder.pia.iob
+        } else {
+            (self.via1.via[viacore::VIA_PRA] | !self.via1.via[viacore::VIA_DDRA]) & 0xff
+        };
     }
 
     /// The cable as this drive's end takes part in it: a 1541 with a cable that is
@@ -1927,6 +1949,11 @@ impl Drive1541 {
     /// catch-up reached. A stopped drive's VIA is not clocked and latches nothing.
     pub(crate) fn parallel_cb1_fall(&mut self) {
         if !self.parallel_active() || self.stopped {
+            return;
+        }
+        if self.parallel.pia {
+            // Prologic Classic: the strobe is the board PIA's CB1 (Denise `pia.cb1In`).
+            self.speeder.classic_cb1_fall(&mut self.parallel);
             return;
         }
         let clk = self.drive_clk;
@@ -2359,6 +2386,7 @@ impl Drive1541 {
             self.phantom_reset();
         }
         self.sync_board_1571_rom();
+        self.sync_parallel_end();
         Ok(())
     }
 
@@ -2635,6 +2663,7 @@ impl Drive1541 {
             self.phantom_reset();
         }
         self.sync_board_1571_rom();
+        self.sync_parallel_end();
         if self.board() == Board::B1541 {
             self.rotation.mechanics = p.mechanics.unwrap_or_default();
         }
@@ -2836,6 +2865,11 @@ impl Drive1541 {
             }
             if addr & 0xc000 == 0x4000 {
                 return if addr & 0x2000 != 0 { p.ram[(addr & 0x1fff) as usize] } else { self.cpu_last_data };
+            }
+        }
+        if self.speeder.kind == crate::drive_speeder::SpeederKind::PrologicClassic {
+            if let Some(v) = self.speeder.clone().classic_io_read(addr, &mut self.parallel.clone(), true) {
+                return v;
             }
         }
         if let Some(v) = self.speeder.peek(&self.rom, addr) {
