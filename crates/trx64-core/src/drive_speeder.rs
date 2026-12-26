@@ -1,5 +1,6 @@
-//! Drive speeder boards (fork, P6): hardware fitted inside a 1541 that adds ROM, control
-//! registers and a faster CPU clock to the stock electronics.
+//! Drive speeder boards (fork, P6): hardware fitted inside a 1541 or a 1570/1571 that adds
+//! ROM, RAM, control registers, a port for the parallel cable or a faster CPU clock to the
+//! stock electronics.
 //!
 //! Ported from Denise (piciji/denise, GPL-3.0), `emulation/libc64/disk/drive/drive.cpp`
 //! (`cpuRead` / `cpuWrite`, the `speeder` branches) and `profdos.cpp`.
@@ -105,6 +106,27 @@
 //! window there), whose port A takes the cable instead of VIA1 (or the 1571's CIA): CA2
 //! going low strobes the C64, the C64's strobe is a CA1 falling edge. The DOS keeps data in
 //! 8 KiB of drive RAM at `$6000` (`driveram 6000`).
+//!
+//! # Professional DOS R5/R6 1571 (Denise `speeder == 8`/`9`)
+//!
+//! A 1570/1571 board: the R4's GCR encoder over an 8 KiB ROM at `$6000-$7FFF`. The clock is
+//! the 1571's own, the cable ends at the 1571's CIA port B (drive1571.rs).
+//!
+//! # ProSpeed 1571 GTI v2.0 (Denise `speeder == 13`)
+//!
+//! A 1570/1571 board with a 64 KiB ROM, 8 KiB of RAM and an 8520 at `$9E20-$9E2F`. The
+//! 8520's port A is the control latch, its port B the cable (PC to the C64's FLAG, the
+//! C64's strobe to its FLAG). While the latch holds bit 0, 1 or 7 the board shows:
+//!
+//! | CPU address     | read (latch bit 1 set)                | read (bit 1 clear) |
+//! |-----------------|---------------------------------------|--------------------|
+//! | `$8000-$9FFF`   | the board RAM                         | ROM `$0000-$1FFF`  |
+//! | `$A000-$BFFF`   | ROM `$A000-$BFFF`                     | ROM `$2000-$3FFF`  |
+//! | `$C000-$DFFF`   | ROM `$8000-$9FFF` (bit 7 clear), else ROM `$C000-$DFFF` | ROM `$4000-$5FFF` |
+//! | `$E000-$F7FF`   | ROM `$E000-$F7FF`                     | ROM `$6000-$77FF`  |
+//! | `$F800-$FFFF`   | ROM `$B800-$BFFF` (bit 0 clear, 35 tracks) or `$F800-$FFFF` | ROM `$7800-$7FFF` |
+//!
+//! Writes to `$8000-$9FFF` go to the RAM (the 8520's window to the 8520), shown or not.
 //!
 //! # The 2 MHz clock in TRX64's drive model
 //!
@@ -288,8 +310,8 @@ pub struct SpeederState {
     /// Prologic Classic: the board's PIA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pia: Option<crate::pia::Pia>,
-    /// ProSpeed 1571: the control latch (the 8520's port A). Its CIA is in the checkpoint
-    /// apart ([`Speeder::prospeed_cia_bytes`]).
+    /// ProSpeed 1571: the control latch (the 8520's port A). Its RAM and 8520 are in the
+    /// checkpoint apart ([`Speeder::prospeed_bytes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ps_control: Option<u8>,
 }
@@ -528,33 +550,19 @@ impl Speeder {
         }
     }
 
-    /// A ProSpeed CPU read: the 8520 at `$9E20-$9E2F` and the board ROM, while visible.
-    fn ps_read(&mut self, drive_rom: &[u8; 0x8000], addr: u16, cable: Option<&mut crate::parallel::ParallelCable>, clk: u64, latch: bool) -> Option<u8> {
-        if !self.ps_visible() {
-            return None;
-        }
-        if addr & 0xfff0 == 0x9e20 {
-            let control = &mut self.ps_control;
-            let BoardCia(cia) = self.ps_cia.as_mut()?;
-            if !latch {
-                return Some(cia.peek(addr & 0x0f));
-            }
-            cia.clk = clk;
-            let v = cia.read(&mut ProSpeedPorts { control, cable }, addr & 0x0f);
-            cia.irq_events.clear();
-            return Some(v);
-        }
+    /// What a ProSpeed read shows outside its 8520, while visible: the RAM and the ROM banks
+    /// (no side effects).
+    fn ps_map(&self, addr: u16) -> Option<u8> {
         let c = self.ps_control;
+        // The RAM at $8000-$9FFF.
+        if c & 0x02 != 0 && addr & 0xe000 == 0x8000 {
+            if let Some(r) = &self.ps_ram {
+                return Some(r[(addr & 0x1fff) as usize]);
+            }
+        }
         let rom = self.rom.as_ref()?;
         let byte = |off: usize| rom[off & (rom.len() - 1)];
-        let _ = drive_rom;
         if c & 0x02 != 0 {
-            // The RAM at $8000-$9FFF.
-            if addr & 0xe000 == 0x8000 {
-                if let Some(r) = &self.ps_ram {
-                    return Some(r[(addr & 0x1fff) as usize]);
-                }
-            }
             // Copy programs at $C000-$DFFF while bit 7 is clear.
             if addr & 0xe000 == 0xc000 && c & 0x80 == 0 {
                 return Some(byte(0x8000 | (addr & 0x1fff) as usize));
@@ -565,11 +573,8 @@ impl Speeder {
                 return Some(byte(base + (addr & 0x7ff) as usize));
             }
         }
-        if addr & 0x8000 != 0 {
-            let bank = if c & 0x02 != 0 { 0x8000 } else { 0 };
-            return Some(byte(bank | (addr & 0x7fff) as usize));
-        }
-        None
+        let bank = if c & 0x02 != 0 { 0x8000 } else { 0 };
+        (addr & 0x8000 != 0).then(|| byte(bank | (addr & 0x7fff) as usize))
     }
 
     /// A ProSpeed CPU write: the 8520 at `$9E20-$9E2F` takes it, and the RAM the rest of
@@ -595,14 +600,14 @@ impl Speeder {
 
     /// The board's RAM and 8520 for a checkpoint, with ProSpeed fitted: 8 KiB of RAM, then
     /// the 8520 as a VICE CIA module.
-    pub fn prospeed_bytes(&mut self, clk: u64) -> Option<Vec<u8>> {
-        let control = &mut self.ps_control;
-        let BoardCia(cia) = self.ps_cia.as_mut()?;
+    pub fn prospeed_bytes(&self, clk: u64) -> Option<Vec<u8>> {
+        // The module write takes the chip mutably: write a copy.
+        let mut cia = self.ps_cia.as_ref()?.0.clone();
+        let mut control = self.ps_control;
         let mut out = self.ps_ram.as_deref().cloned().unwrap_or_else(|| vec![0; 0x2000]);
         cia.clk = clk;
         let mut s = crate::vice_snapshot_stream::SnapshotT::create_in_memory();
-        cia.snapshot_write_module(&mut ProSpeedPorts { control, cable: None }, &mut s);
-        cia.irq_events.clear();
+        cia.snapshot_write_module(&mut ProSpeedPorts { control: &mut control, cable: None }, &mut s);
         out.extend(s.to_bytes());
         Some(out)
     }
@@ -657,27 +662,44 @@ impl Speeder {
         }
     }
 
-    /// A CPU read of a board's PIA or registers (Prologic Classic `$B800-$B80F`, DolphinDOS 3
-    /// `$5000-$5FFF`), the PIA on `cable`. `None`: the rest of the map decides. `peek`: no
-    /// side effects.
-    pub(crate) fn pia_io_read(&mut self, addr: u16, cable: &mut crate::parallel::ParallelCable, peek: bool) -> Option<u8> {
-        let mut ports = BoardPiaPorts { cable, port_b: self.pia_cable_b() };
-        if self.kind == SpeederKind::DolphinDos3 {
-            if addr & 0xf000 != 0x5000 {
-                return None;
+    /// The board register at `addr`: Prologic Classic's four at `$B800-$B80F`, DolphinDOS 3's
+    /// PIA at `$5000-$5FFF`.
+    #[inline]
+    fn board_reg(&self, addr: u16) -> Option<BoardReg> {
+        match self.kind {
+            SpeederKind::DolphinDos3 if addr & 0xf000 == 0x5000 => Some(BoardReg::Pia((addr & 3) as u8)),
+            SpeederKind::PrologicClassic if addr & 0xfff0 == 0xb800 => Some(match (addr >> 2) & 3 {
+                0 => BoardReg::Clock,
+                1 => BoardReg::Track40,
+                r => BoardReg::Pia(r as u8),
+            }),
+            _ => None,
+        }
+    }
+
+    /// A CPU read of a board's PIA or registers ([`Self::board_reg`]), the PIA on `cable`.
+    /// `None`: the rest of the map decides.
+    #[inline]
+    pub(crate) fn pia_io_read(&mut self, addr: u16, cable: &mut crate::parallel::ParallelCable) -> Option<u8> {
+        match self.board_reg(addr)? {
+            BoardReg::Clock => Some(self.pl_clock),
+            BoardReg::Track40 => None,
+            BoardReg::Pia(r) => {
+                let port_b = self.pia_cable_b();
+                Some(self.pia.read(r, &mut BoardPiaPorts { cable, port_b }))
             }
-            let reg = (addr & 3) as u8;
-            return Some(if peek { self.pia.peek(reg, &mut ports) } else { self.pia.read(reg, &mut ports) });
         }
-        if self.kind != SpeederKind::PrologicClassic || addr & 0xfff0 != 0xb800 {
-            return None;
-        }
-        let reg = ((addr >> 2) & 3) as u8;
-        match reg {
-            0 => Some(self.pl_clock),
-            1 => None,
-            _ if peek => Some(self.pia.peek(reg, &mut ports)),
-            _ => Some(self.pia.read(reg, &mut ports)),
+    }
+
+    /// [`Self::pia_io_read`] for the monitor: no side effects.
+    pub(crate) fn pia_io_peek(&self, addr: u16, cable: &crate::parallel::ParallelCable) -> Option<u8> {
+        match self.board_reg(addr)? {
+            BoardReg::Clock => Some(self.pl_clock),
+            BoardReg::Track40 => None,
+            BoardReg::Pia(r) => {
+                let mut cable = cable.clone();
+                Some(self.pia.peek(r, &mut BoardPiaPorts { cable: &mut cable, port_b: self.pia_cable_b() }))
+            }
         }
     }
 
@@ -690,25 +712,17 @@ impl Speeder {
         clk: u64,
         speed_changed: &mut bool,
     ) -> bool {
-        let port_b = self.pia_cable_b();
-        if self.kind == SpeederKind::DolphinDos3 {
-            if addr & 0xf000 != 0x5000 {
-                return false;
-            }
-            self.pia.write((addr & 3) as u8, val, &mut BoardPiaPorts { cable, port_b });
-            return true;
-        }
-        if self.kind != SpeederKind::PrologicClassic || addr & 0xfff0 != 0xb800 {
-            return false;
-        }
-        let reg = ((addr >> 2) & 3) as u8;
+        let Some(reg) = self.board_reg(addr) else { return false };
         match reg {
-            0 => {
+            BoardReg::Clock => {
                 self.pl_clock = val;
                 *speed_changed |= self.set_fast(val & 1 == 0, clk);
             }
-            1 => self.pl_40 = val & 8 == 0,
-            _ => self.pia.write(reg, val, &mut BoardPiaPorts { cable, port_b }),
+            BoardReg::Track40 => self.pl_40 = val & 8 == 0,
+            BoardReg::Pia(r) => {
+                let port_b = self.pia_cable_b();
+                self.pia.write(r, val, &mut BoardPiaPorts { cable, port_b });
+            }
         }
         true
     }
@@ -857,10 +871,21 @@ impl Speeder {
     /// Denise `readProfDosEncoder`: in `$7000-$7FFF` the address's nibble lines are rebuilt
     /// from the previous access's nibble — `A11` clear: `A7-A4` take the latched nibble;
     /// `A11` set: `A7-A4` take the latched nibble and `A3-A0` the address's `A7-A4`. The
-    /// low nibble of the resulting address is latched. `latch` false: a peek, no change.
+    /// low nibble of the resulting address is latched.
     #[inline]
-    fn encoder(&mut self, drive_rom: &[u8; 0x8000], addr: u16, latch: bool) -> u8 {
+    fn encoder(&mut self, drive_rom: &[u8; 0x8000], addr: u16) -> u8 {
+        let (v, latched) = self.encoder_peek(drive_rom, addr);
+        if let Some(n) = latched {
+            self.nibble = n;
+        }
+        v
+    }
+
+    /// [`Self::encoder`] without the latch: the byte, and the nibble a read would latch.
+    #[inline]
+    fn encoder_peek(&self, drive_rom: &[u8; 0x8000], addr: u16) -> (u8, Option<u8>) {
         let mut a = addr;
+        let mut latched = None;
         if (a & 0xf000) == 0x7000 {
             let n = self.nibble as u16;
             if a & 0x0800 == 0 {
@@ -868,12 +893,10 @@ impl Speeder {
             } else {
                 a = (a & 0xff00) | (n << 4) | ((a >> 4) & 15);
             }
-            if latch {
-                self.nibble = (a & 15) as u8;
-            }
+            latched = Some((a & 15) as u8);
         }
         let bank = if self.fallback { 0x4000 } else { 0 };
-        self.rom_byte(drive_rom, bank | (a & 0x1fff) as usize)
+        (self.rom_byte(drive_rom, bank | (a & 0x1fff) as usize), latched)
     }
 
     /// The `$E000-$FFFF` window: board ROM `$2000-$3FFF`, or `$6000-$7FFF` on the Disk
@@ -911,13 +934,13 @@ impl Speeder {
                     *speed_changed |= self.set_fast(addr & 0x4000 == 0, clk);
                 }
                 match addr & 0xe000 {
-                    0x6000 => Access::Value(self.encoder(drive_rom, addr, true)),
+                    0x6000 => Access::Value(self.encoder(drive_rom, addr)),
                     0xe000 => Access::Value(self.top_byte(drive_rom, addr)),
                     _ => Access::Pass,
                 }
             }
             SpeederKind::DiskDemon => match addr & 0xe000 {
-                0x6000 => Access::Value(self.encoder(drive_rom, addr, true)),
+                0x6000 => Access::Value(self.encoder(drive_rom, addr)),
                 0xe000 => Access::Value(self.top_byte(drive_rom, addr)),
                 _ => Access::Pass,
             },
@@ -935,9 +958,9 @@ impl Speeder {
         }
     }
 
-    /// A 1570/1571 board's window (`latch` false: a peek). ProfDOS R5/R6: the GCR encoder at
-    /// `$6000-$7FFF` (Denise `cpuRead`, `DRIVE_MODE_157x`, speeder 8/9). ProSpeed: its 8520
-    /// and ROM banks (speeder 13).
+    /// A 1570/1571 board's window. ProfDOS R5/R6: the GCR encoder at `$6000-$7FFF` (Denise
+    /// `cpuRead`, `DRIVE_MODE_157x`, speeder 8/9). ProSpeed: its 8520 at `$9E20-$9E2F` and
+    /// its RAM and ROM banks, while visible (speeder 13).
     #[inline]
     pub(crate) fn read_157x(
         &mut self,
@@ -945,15 +968,20 @@ impl Speeder {
         addr: u16,
         cable: Option<&mut crate::parallel::ParallelCable>,
         clk: u64,
-        latch: bool,
     ) -> Option<u8> {
         match self.kind {
-            SpeederKind::ProfDosR5R6 if addr & 0xe000 == 0x6000 => Some(if latch {
-                self.encoder(drive_rom, addr, true)
-            } else {
-                self.clone().encoder(drive_rom, addr, false)
-            }),
-            SpeederKind::ProSpeed1571 => self.ps_read(drive_rom, addr, cable, clk, latch),
+            SpeederKind::ProfDosR5R6 if addr & 0xe000 == 0x6000 => Some(self.encoder(drive_rom, addr)),
+            SpeederKind::ProSpeed1571 if self.ps_visible() => {
+                if addr & 0xfff0 != 0x9e20 {
+                    return self.ps_map(addr);
+                }
+                let control = &mut self.ps_control;
+                let BoardCia(cia) = self.ps_cia.as_mut()?;
+                cia.clk = clk;
+                let v = cia.read(&mut ProSpeedPorts { control, cable }, addr & 0x0f);
+                cia.irq_events.clear();
+                Some(v)
+            }
             _ => None,
         }
     }
@@ -1030,24 +1058,30 @@ impl Speeder {
                 }
                 Access::Pass
             }
-            // `$B800` goes to [`Self::classic_io_write`] first.
+            // `$B800` goes to [`Self::pia_io_write`] first.
             SpeederKind::PrologicClassic => Access::Pass,
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 | SpeederKind::ProfDosR5R6 | SpeederKind::ProSpeed1571 => Access::Pass,
         }
     }
 
-    /// A side-effect-free read for the monitor: the board's ROM windows, or `None`.
+    /// A side-effect-free read for the monitor: the board's ROM windows (and a 1570/1571
+    /// board's, from that drive's ROM), or `None`.
     pub fn peek(&self, drive_rom: &[u8; 0x8000], addr: u16) -> Option<u8> {
         match self.kind {
             SpeederKind::None => None,
             SpeederKind::ProfDosR3R4 | SpeederKind::DiskDemon => match addr & 0xe000 {
-                0x6000 => Some(self.clone().encoder(drive_rom, addr, false)),
+                0x6000 => Some(self.encoder_peek(drive_rom, addr).0),
                 0xe000 => Some(self.top_byte(drive_rom, addr)),
                 _ => None,
             },
+            SpeederKind::ProfDosR5R6 => (addr & 0xe000 == 0x6000).then(|| self.encoder_peek(drive_rom, addr).0),
+            SpeederKind::ProSpeed1571 if self.ps_visible() => match &self.ps_cia {
+                Some(BoardCia(cia)) if addr & 0xfff0 == 0x9e20 => Some(cia.peek(addr & 0x0f)),
+                _ => self.ps_map(addr),
+            },
             SpeederKind::TurboTrans => self.tt_read(drive_rom, addr),
             SpeederKind::Prologic | SpeederKind::PrologicClassic => self.prologic_rom(drive_rom, addr),
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 | SpeederKind::ProfDosR5R6 | SpeederKind::ProSpeed1571 => None,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 | SpeederKind::ProSpeed1571 => None,
         }
     }
 
@@ -1232,6 +1266,16 @@ mod tests {
         assert_eq!(SpeederKind::parse("Turbo Trans"), Some(SpeederKind::TurboTrans));
         assert_eq!(SpeederKind::parse("warp9"), None);
     }
+}
+
+/// A board register ([`Speeder::board_reg`]).
+enum BoardReg {
+    /// Prologic Classic `$B800`: the clock.
+    Clock,
+    /// Prologic Classic `$B804`: the 40-track mode (write only).
+    Track40,
+    /// A PIA register (0-3).
+    Pia(u8),
 }
 
 /// A board PIA as wired to the cable: one port (B on the Prologic Classic, A on DolphinDOS 3)

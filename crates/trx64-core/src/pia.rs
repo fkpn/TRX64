@@ -1,5 +1,5 @@
-//! pia.rs — the Motorola MC6821 PIA (fork, P6), as the Prologic DOS Classic drive board and
-//! the Prologic expansion-port cartridge use it.
+//! pia.rs — the Motorola MC6821 PIA (fork, P6), as the Prologic DOS Classic and DolphinDOS 3
+//! drive boards and the Prologic expansion-port cartridge use it.
 //!
 //! Ported from Denise (piciji/denise, GPL-3.0), `emulation/tools/pia.cpp`. The chip has
 //! four registers (`RS1 RS0`): 0 port A data or DDR (CRA bit 2 picks), 1 CRA, 2 port B

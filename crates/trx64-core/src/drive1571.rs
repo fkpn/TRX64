@@ -177,10 +177,10 @@ impl Bus1571<'_> {
         r
     }
 
-    /// The cable on the CIA's port B: plugged in, and no board PIA takes it.
+    /// The cable on the CIA's port B: plugged in, and no board takes it.
     #[inline]
     fn cia_cable<'b>(board: &'b mut Option<(&mut crate::drive_speeder::Speeder, &mut crate::parallel::ParallelCable)>) -> Option<&'b mut crate::parallel::ParallelCable> {
-        board.as_mut().map(|(_, c)| &mut **c).filter(|c| c.connected() && !c.pia)
+        board.as_mut().map(|(_, c)| &mut **c).filter(|c| c.stock_end())
     }
 
     #[inline]
@@ -220,11 +220,12 @@ impl Bus1571<'_> {
 impl DriveCore6510Bus for Bus1571<'_> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
-        let clk = self.clk();
-        if let Some((s, c)) = self.board.as_mut() {
-            let v = match s.pia_io_read(addr, c, false) {
+        if self.board.is_some() {
+            let clk = self.clk();
+            let (s, c) = self.board.as_mut().expect("checked");
+            let v = match s.pia_io_read(addr, c) {
                 Some(v) => Some(v),
-                None => s.read_157x(self.rom, addr, Some(&mut **c), clk, true),
+                None => s.read_157x(self.rom, addr, Some(&mut **c), clk),
             };
             if let Some(v) = v {
                 *self.cpu_last_data = v;
@@ -259,10 +260,12 @@ impl DriveCore6510Bus for Bus1571<'_> {
     fn write(&mut self, addr: u16, val: u8) {
         // Every store puts its byte on the bus first (`drive_store_free`).
         *self.cpu_last_data = val;
-        let clk = self.clk();
-        if let Some((s, c)) = self.board.as_mut() {
+        if self.board.is_some() {
+            let clk = self.clk();
+            let (s, c) = self.board.as_mut().expect("checked");
+            // No 1570/1571 board switches the clock through its registers.
             let mut changed = false;
-            if s.pia_io_write(addr, val, c, 0, &mut changed) || s.write_157x(addr, val, Some(&mut **c), clk) {
+            if s.pia_io_write(addr, val, c, clk, &mut changed) || s.write_157x(addr, val, Some(&mut **c), clk) {
                 return;
             }
         }

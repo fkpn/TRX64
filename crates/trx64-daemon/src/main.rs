@@ -8378,11 +8378,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         }
 
         // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
-        // `board` ("profdos-r3r4", "diskdemon", "phantom", "speeddos-expert", "supercard-plus",
-        // "turbotrans", "prologic", "prologic-classic", "dolphindos-v3", "profdos-r5r6", "prospeed-1571",
-        // "none") fits or
-        // removes it; `rom` is the board's own ROM file (Denise's "expanded" firmware) or "default" for the
-        // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
+        // `board` (one of `SpeederKind::NAMES`, or "none") fits or removes it; `rom` is the
+        // board's own ROM file (Denise's "expanded" firmware) or "default" for the drive ROM's
+        // DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
         "session/drive_board" => {
             use trx64_core::drive_speeder::SpeederKind;
@@ -8591,9 +8589,13 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             };
             if *preset != stock && !fits {
                 return Response::err(id, -32602, format!(
-                    "session/speeder: drive {unit} is a {}; this preset is for a {} (a 1570/1571 takes a preset with a drive1571 ROM)",
+                    "session/speeder: drive {unit} is a {}; {}",
                     drive_board.name(),
-                    if drive_board == trx64_core::drive::Board::B1541 { "1570/1571" } else { "1541" }
+                    match drive_board {
+                        trx64_core::drive::Board::B1541 => "this preset's board fits only a 1570/1571",
+                        trx64_core::drive::Board::B1581 => "a 1581 takes no speeder preset",
+                        _ => "this preset is for a 1541 (a 1570/1571 takes a preset with a drive1571 ROM, or a 1570/1571 board)",
+                    }
                 ));
             }
             if cart.is_some() && st.session.machine.cartridge.is_some() {

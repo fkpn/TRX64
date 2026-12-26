@@ -554,7 +554,7 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         }
         if self.speeder.fitted() {
             // Prologic Classic, DolphinDOS 3: the board's registers and PIA, the cable on the PIA.
-            if let Some(v) = self.speeder.pia_io_read(addr, self.parallel, false) {
+            if let Some(v) = self.speeder.pia_io_read(addr, self.parallel) {
                 *self.cpu_last_data = v;
                 return v;
             }
@@ -1923,11 +1923,11 @@ impl Drive1541 {
         self.sync_parallel_end();
     }
 
-    /// Where the cable ends in this drive — VIA1 port A, or a Prologic Classic's PIA port
-    /// B — and what that end drives now.
+    /// Where the cable ends in this drive — a board's PIA or 8520, a 1570/1571's CIA port B,
+    /// or a 1541's VIA1 port A — and what that end drives now.
     fn sync_parallel_end(&mut self) {
         // A board PIA (Prologic Classic, DolphinDOS 3) or the ProSpeed's 8520 takes the cable.
-        self.parallel.pia = self.speeder.has_pia() || self.speeder.takes_cable_on_cia();
+        self.parallel.board_end = self.speeder.has_pia() || self.speeder.takes_cable_on_cia();
         // DolphinDOS 3's 1541 ROM in a 1571, as Denise runs it: VIA1 PA5/PA2 count only as
         // outputs, and a single-sided image stays on side 0 (`Rotation::denise_port_a`).
         let denise_port_a = self.speeder.kind == crate::drive_speeder::SpeederKind::DolphinDos3;
@@ -1936,7 +1936,7 @@ impl Drive1541 {
         }
         self.parallel.drive_value = if self.speeder.takes_cable_on_cia() {
             self.speeder.ps_cable_out()
-        } else if self.parallel.pia {
+        } else if self.parallel.board_end {
             self.speeder.pia_cable_out()
         } else if let Some(b) = &self.board_1571 {
             b.cia_pb_out()
@@ -1968,7 +1968,7 @@ impl Drive1541 {
             self.speeder.ps_flag(clk);
             return;
         }
-        if self.parallel.pia {
+        if self.parallel.board_end {
             // Prologic Classic, DolphinDOS 3: the strobe is the board PIA's CB1 / CA1.
             self.speeder.pia_strobe(&mut self.parallel);
             return;
@@ -2384,8 +2384,8 @@ impl Drive1541 {
         self.speeder.is_fast()
     }
 
-    /// Fit a speeder board, or remove it with `None`. A 1541 takes every board, a 1570/1571
-    /// the SuperCard+ ([`crate::drive_speeder::SpeederKind::fits_1571`]). The board comes
+    /// Fit a speeder board, or remove it with `None`. Which drive takes which board:
+    /// [`crate::drive_speeder::SpeederKind::fits_1541`] and `fits_1571`. The board comes
     /// up as at power-on (1 MHz); the drive is not reset here — a caller that changes the
     /// running DOS's memory map resets it ([`Self::power_on_reset`]).
     pub fn set_speeder(&mut self, kind: crate::drive_speeder::SpeederKind) -> Result<(), String> {
@@ -2444,7 +2444,7 @@ impl Drive1541 {
 
     /// The ProSpeed 1571 board's RAM and 8520 for a checkpoint, with that board fitted.
     pub fn prospeed_bytes(&self) -> Option<Vec<u8>> {
-        self.speeder.clone().prospeed_bytes(self.board_clk())
+        self.speeder.prospeed_bytes(self.board_clk())
     }
 
     /// Put the ProSpeed board back from [`Self::prospeed_bytes`]; `None` leaves it as reset.
@@ -2893,17 +2893,15 @@ impl Drive1541 {
     /// without their port hooks, so a peek never turns the disk, clears
     /// byte_ready/IFR or dispatches a timer alarm. Read-inspect only.
     pub fn drive_peek(&self, addr: u16) -> u8 {
-        if self.speeder.has_pia() {
-            if let Some(v) = self.speeder.clone().pia_io_read(addr, &mut self.parallel.clone(), true) {
-                return v;
-            }
+        if let Some(v) = self.speeder.pia_io_peek(addr, &self.parallel) {
+            return v;
         }
         if let Some(b) = &self.board_1581 {
             return b.peek(addr);
         }
         if let Some(b) = &self.board_1571 {
             let rom: &[u8; 0x8000] = b.rom().try_into().expect("a 32 KiB ROM");
-            if let Some(v) = self.speeder.clone().read_157x(rom, addr, None, 0, false) {
+            if let Some(v) = self.speeder.peek(rom, addr) {
                 return v;
             }
             return b.peek(addr);

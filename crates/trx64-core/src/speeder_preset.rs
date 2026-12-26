@@ -66,7 +66,7 @@ impl PresetFile {
             toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut presets = BTreeMap::new();
         for (k, p) in raw {
-            let key = k.trim().to_ascii_lowercase();
+            let key = preset_key(&k);
             p.check().map_err(|e| format!("{}: [{k}]: {e}", path.display()))?;
             presets.insert(key, p);
         }
@@ -87,7 +87,7 @@ impl PresetFile {
 
     /// A preset by name (case and `_`/space are ignored).
     pub fn get(&self, name: &str) -> Option<&Preset> {
-        self.presets.get(&name.trim().to_ascii_lowercase().replace(['_', ' '], "-"))
+        self.presets.get(&preset_key(name))
     }
 
     /// A ROM path from the file, made absolute against the file's folder.
@@ -99,6 +99,12 @@ impl PresetFile {
             self.path.parent().unwrap_or(Path::new(".")).join(p)
         }
     }
+}
+
+/// A preset's name as the file's table and a request both spell it: lower case, `_` and
+/// spaces as `-`.
+fn preset_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace(['_', ' '], "-")
 }
 
 impl Preset {
@@ -165,6 +171,9 @@ kernal = "C:/abs/speeddos.rom"
         // The section name is matched without case.
         assert_eq!(f.get("profdos-r3").unwrap().fastloader.as_deref(), Some("profdos"));
         assert!(f.get("speeddos").unwrap().driveboard.is_none());
+        // A section spelt with `_` or spaces is found however the request spells it.
+        let g = PresetFile::parse("[\"My_Speeder 2\"]\nparallel = \"standard\"\n", Path::new("s.toml")).unwrap();
+        assert!(g.get("my-speeder-2").is_some() && g.get("My_Speeder_2").is_some());
     }
 
     #[test]
