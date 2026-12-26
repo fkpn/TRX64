@@ -573,6 +573,10 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
                 return v;
             }
         }
+        if let Some(v) = self.speeder.low_rom(addr) {
+            *self.cpu_last_data = v;
+            return v;
+        }
         match addr {
             0x0000..=0x7FFF => {
                 // VIA1: $1800-$1BFF (mirror every $400) — the 1:1-ported viacore
@@ -2795,6 +2799,9 @@ impl Drive1541 {
         }
         if let Some(b) = exp_bank(addr).and_then(|i| self.exp_ram[i].as_ref()) {
             return b[(addr & 0x1fff) as usize];
+        }
+        if let Some(v) = self.speeder.low_rom(addr) {
+            return v;
         }
         // via1d1541.c:345 — driveid = (number << 5) & 0x60, the device-ID jumpers.
         let driveid = ((self.dnr() << 5) & 0x60) as u8;

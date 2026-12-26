@@ -8350,8 +8350,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         }
 
         // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
-        // `board` ("profdos-r3r4", "diskdemon", "none") fits or removes it; `rom` is the board's
-        // own ROM file (Denise's "expanded" firmware, 16/32 KiB) or "default" for the
+        // `board` ("profdos-r3r4", "diskdemon", "phantom", "speeddos-expert", "none") fits or
+        // removes it; `rom` is the board's own ROM file (Denise's "expanded" firmware) or "default" for the
         // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
         "session/drive_board" => {

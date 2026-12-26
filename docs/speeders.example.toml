@@ -8,7 +8,7 @@
 #   name       = text shown by /speeder list
 #   parallel   = "standard"              user-port parallel cable
 #   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
-#   driveboard = "profdos-r3r4" | "diskdemon"   board fitted in the drive
+#   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert"   board in the drive
 #   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
 #   drive      = file                    the drive DOS (Denise's 1541 slot)
 #   kernal     = file                    the C64 KERNAL...
@@ -25,12 +25,26 @@ parallel = "standard"
 kernal   = "SpeedDOS/C64-SpeedDOS-Plus.rom"
 drive    = "SpeedDOS/1541-SpeedDOS-35.rom"
 
+# SpeedDOS Expert: the Expert Add-on ROM ($8000) goes in the expanded slot, the SpeedDOS DOS
+# in the drive slot, so one Add-on serves the 35- and the 40-track DOS. A combined 32 KiB
+# Expert drive ROM still works as `drive` with no driveboard.
 [speeddos-expert]
-name     = "SpeedDOS Expert (8 KiB drive RAM at $A000)"
-parallel = "standard"
-driveram = "a000"
-kernal   = "SpeedDOS/SpeedDOS Expert/C64_SpeedDOS-Expert.rom"
-drive    = "SpeedDOS/SpeedDOS Expert/1541_SpeedDOS_Expert.bin"
+name       = "SpeedDOS Expert, 35-track DOS (8 KiB drive RAM at $A000)"
+parallel   = "standard"
+driveram   = "a000"
+driveboard = "speeddos-expert"
+expanded   = "SpeedDOS/SpeedDOS Expert/1541_Expert-Addon.rom"
+kernal     = "SpeedDOS/SpeedDOS Expert/C64_SpeedDOS-Expert.rom"
+drive      = "SpeedDOS/1541-SpeedDOS-35.rom"
+
+# [speeddos-expert-40]
+# name       = "SpeedDOS Expert, 40-track DOS (8 KiB drive RAM at $A000)"
+# parallel   = "standard"
+# driveram   = "a000"
+# driveboard = "speeddos-expert"
+# expanded   = "SpeedDOS/SpeedDOS Expert/1541_Expert-Addon.rom"
+# kernal     = "SpeedDOS/SpeedDOS Expert/C64_SpeedDOS-Expert.rom"
+# drive      = "SpeedDOS/1541-SpeedDOS-40.rom"
 
 [rapidos]
 name     = "RapiDOS"

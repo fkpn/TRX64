@@ -38,6 +38,15 @@
 //! board, and its whole memory map, is the drive's (phantom.rs), as it switches off with
 //! its VIA's PB5.
 //!
+//! # SpeedDOS Expert (fork; no Denise board)
+//!
+//! The Expert Add-on ROM in the drive at `$8000`: the board ROM (4, 8 or 16 KiB) is read
+//! from `$8000` up, `$FF` past its end, up to `$BFFF`; a 32 KiB image (a whole Expert drive
+//! ROM, `$8000-$FFFF`) gives its first 16 KiB. `$C000-$FFFF` stays the drive ROM's DOS, so
+//! the same Add-on runs on the 35- or the 40-track SpeedDOS. An 8 KiB drive RAM bank at
+//! `$8000` or `$A000` covers the ROM where it is fitted. The C64 side enters the Add-on
+//! through its jump table at `$8000` (M-E); the DOS has no hook into it.
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -77,6 +86,9 @@ pub enum SpeederKind {
     /// and a GCR group counter (phantom.rs).
     #[serde(rename = "phantom")]
     Phantom,
+    /// SpeedDOS Expert: the Expert Add-on ROM at `$8000-$BFFF` over any SpeedDOS DOS.
+    #[serde(rename = "speeddos-expert")]
+    SpeedDosExpert,
 }
 
 impl SpeederKind {
@@ -86,6 +98,7 @@ impl SpeederKind {
             SpeederKind::ProfDosR3R4 => "profdos-r3r4",
             SpeederKind::DiskDemon => "diskdemon",
             SpeederKind::Phantom => "phantom",
+            SpeederKind::SpeedDosExpert => "speeddos-expert",
         }
     }
 
@@ -97,6 +110,7 @@ impl SpeederKind {
             }
             "diskdemon" | "disk-demon" => Some(SpeederKind::DiskDemon),
             "phantom" | "the-phantom" | "trilogic-phantom" => Some(SpeederKind::Phantom),
+            "speeddos-expert" | "expert" | "expert-addon" | "speeddos-expert-addon" => Some(SpeederKind::SpeedDosExpert),
             _ => None,
         }
     }
@@ -108,11 +122,12 @@ impl SpeederKind {
             SpeederKind::ProfDosR3R4 => &[PROFDOS_ROM_SIZE, 2 * PROFDOS_ROM_SIZE],
             SpeederKind::DiskDemon => &[2 * PROFDOS_ROM_SIZE],
             SpeederKind::Phantom => &[crate::phantom::PHANTOM_ROM_SIZE],
+            SpeederKind::SpeedDosExpert => &[0x1000, 0x2000, 0x4000, 0x8000],
         }
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | none";
 }
 
 /// The board's state for a checkpoint ([`crate::drive::DrivePart`]).
@@ -305,8 +320,22 @@ impl Speeder {
                 _ => Access::Pass,
             },
             // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
-            SpeederKind::Phantom => Access::Pass,
+            // The Expert ROM sits under the RAM expansion ([`Self::low_rom`]).
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert => Access::Pass,
         }
+    }
+
+    /// SpeedDOS Expert: the Add-on ROM at `$8000-$BFFF`, read after the RAM expansion (a
+    /// bank fitted there covers it). `None` elsewhere, for other boards, and without a ROM
+    /// (the drive ROM's own `$8000-$BFFF` then shows).
+    #[inline]
+    pub fn low_rom(&self, addr: u16) -> Option<u8> {
+        if self.kind != SpeederKind::SpeedDosExpert || addr & 0xc000 != 0x8000 {
+            return None;
+        }
+        let r = self.rom.as_ref()?;
+        let off = (addr & 0x3fff) as usize;
+        Some(r.get(off).copied().unwrap_or(0xff))
     }
 
     /// A write at `addr` (Denise `cpuWrite`, `speeder == 7`).
@@ -343,7 +372,7 @@ impl Speeder {
                 }
                 Access::Pass
             }
-            SpeederKind::Phantom => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert => Access::Pass,
         }
     }
 
@@ -356,7 +385,7 @@ impl Speeder {
                 0xe000 => Some(self.top_byte(drive_rom, addr)),
                 _ => None,
             },
-            SpeederKind::Phantom => None,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert => None,
         }
     }
 
@@ -522,6 +551,8 @@ mod tests {
         assert_eq!(SpeederKind::parse("ProfDOS-R4"), Some(SpeederKind::ProfDosR3R4));
         assert_eq!(SpeederKind::parse("off"), Some(SpeederKind::None));
         assert_eq!(SpeederKind::parse("The Phantom"), Some(SpeederKind::Phantom));
+        assert_eq!(SpeederKind::parse("SpeedDOS Expert"), Some(SpeederKind::SpeedDosExpert));
+        assert_eq!(SpeederKind::parse("expert"), Some(SpeederKind::SpeedDosExpert));
         assert_eq!(SpeederKind::parse("warp9"), None);
     }
 }

@@ -85,13 +85,14 @@ struct Cli {
     speeder: Option<String>,
 
     /// Fit a board in drive 8 (fork, P6): `profdos-r3r4` (Professional DOS R3/R4, RapiDOS
-    /// Professional) or `diskdemon`; with `--parallel-cable` and `--drive-ram 4000`.
+    /// Professional), `diskdemon`, `phantom` or `speeddos-expert` (the Expert Add-on ROM at
+    /// $8000 over the SpeedDOS DOS in the drive ROM); with `--parallel-cable` and `--drive-ram`.
     /// Live: `/driveboard 8 <board> [rom]`.
     #[arg(long, value_name = "BOARD")]
     drive_board: Option<String>,
 
     /// The drive board's own ROM (Denise's "Expanded" slot): 16/32 KiB for Professional DOS,
-    /// 32 KiB for the Disk Demon.
+    /// 32 KiB for the Disk Demon and the Phantom, 4/8/16 KiB for the SpeedDOS Expert Add-on.
     #[arg(long, value_name = "FILE")]
     drive_board_rom: Option<PathBuf>,
 

@@ -117,3 +117,49 @@ fn only_a_1541_takes_a_board() {
     assert!(m.drive8.set_speeder(SpeederKind::None).is_ok());
     assert!(m.drive8.set_speeder_rom(Some(vec![0; 100])).is_err() || m.drive8.speeder() == SpeederKind::None);
 }
+
+/// The SpeedDOS Expert board: its Add-on ROM at $8000 (`$FF` past its end, to $BFFF) over
+/// the drive ROM's DOS, under a fitted RAM bank, seen alike by the monitor and the CPU.
+#[test]
+fn the_expert_addon_sits_at_8000_over_the_dos() {
+    let mut m = Machine::new();
+    m.drive8.set_speeder(SpeederKind::SpeedDosExpert).expect("a 1541 takes the board");
+    let stock_c000 = m.drive8.drive_peek(0xc000);
+    let stock_8000 = m.drive8.drive_peek(0x8000);
+    // Without its ROM the drive ROM shows through.
+    assert_eq!(m.drive8.drive_peek(0x8000), stock_8000);
+    assert!(m.drive8.set_speeder_rom(Some(vec![0; 0x1800])).is_err(), "6 KiB is no Add-on size");
+    let addon: Vec<u8> = (0..0x1000).map(|i| (i * 7 + 3) as u8).collect();
+    m.drive8.set_speeder_rom(Some(addon.clone())).expect("a 4 KiB Add-on");
+    assert_eq!(m.drive8.drive_peek(0x8000), addon[0]);
+    assert_eq!(m.drive8.drive_peek(0x8fff), addon[0xfff]);
+    assert_eq!(m.drive8.drive_peek(0x9000), 0xff);
+    assert_eq!(m.drive8.drive_peek(0xbfff), 0xff);
+    assert_eq!(m.drive8.drive_peek(0xc000), stock_c000, "the DOS stays");
+    // A 32 KiB Expert drive ROM gives its $8000-$BFFF.
+    let whole: Vec<u8> = (0..0x8000).map(|i| (i >> 8) as u8).collect();
+    m.drive8.set_speeder_rom(Some(whole)).expect("a 32 KiB image");
+    assert_eq!(m.drive8.drive_peek(0xa100), 0x21);
+    assert_eq!(m.drive8.drive_peek(0xc000), stock_c000);
+    // A RAM bank at $A000 covers the ROM there, not at $8000.
+    m.drive8.set_ram_expansion(0x10).expect("the $A000 bank");
+    assert_eq!(m.drive8.drive_peek(0xa100), 0x00);
+    assert_eq!(m.drive8.drive_peek(0x8100), 0x01);
+
+    // The CPU: LDA $8123 / STA $10 / LDA $9000 / STA $11 / JMP *.
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    run(&mut m, 2_500_000);
+    m.drive8.set_speeder(SpeederKind::SpeedDosExpert).expect("board");
+    m.drive8.set_speeder_rom(Some(addon.clone())).expect("Add-on");
+    let prog = [0xAD, 0x23, 0x81, 0x85, 0x10, 0xAD, 0x00, 0x90, 0x85, 0x11, 0x4C, 0x0A, 0x03];
+    for (i, b) in prog.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    run(&mut m, 10_000);
+    assert_eq!(m.drive8.drive_ram_read(0x10), addon[0x123]);
+    assert_eq!(m.drive8.drive_ram_read(0x11), 0xff);
+}
