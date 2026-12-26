@@ -39,6 +39,9 @@ pub struct Preset {
     pub expanded: Option<String>,
     /// The drive DOS (Denise's 1541 slot); left out: the ROM directory's.
     pub drive: Option<String>,
+    /// The 32 KiB DOS for a 1570/1571 (Denise's 1571 slot). Only a preset that has it can be
+    /// set on a 1570/1571 drive; the other presets are for a 1541.
+    pub drive1571: Option<String>,
     /// The C64 KERNAL; left out: the ROM directory's. With `fastloader` it goes into that
     /// cartridge instead of the KERNAL socket.
     pub kernal: Option<String>,

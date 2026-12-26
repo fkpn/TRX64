@@ -2481,6 +2481,24 @@ impl Board1571Link<'_> {
         self.rotation.set_half_track_side(ht, side);
     }
 
+    /// Denise's rule for PA5 and PA2 (see [`Rotation::denise_port_a`]): `out` is what port A
+    /// drives (`PRA & DDRA`); a line that changes from the drive's state takes effect.
+    fn denise_port_a(&mut self, clk: u64, out: u8) {
+        let fast = out & 0x20 != 0;
+        if fast != (*self.clock_frequency == 2) {
+            self.drivesync_set_1571(clk, fast);
+        }
+        // An image with no second side keeps the head on side 0.
+        let two_sided = matches!(
+            self.rotation.writeback_kind,
+            Some(crate::gcr::WritebackKind::D71 | crate::gcr::WritebackKind::G71)
+        );
+        let side = if two_sided { ((out >> 2) & 1) as i32 } else { 0 };
+        if side != self.rotation.side {
+            self.glue1571_side_set(clk, side);
+        }
+    }
+
     /// c64fastiec.c:112-118 `iec_fast_drive_direction`.
     fn iec_fast_drive_direction(&mut self, clk: u64, direction: bool) {
         if direction != *self.fast_dir {
@@ -2532,11 +2550,15 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
         // switch, PA2 the side, PA1 the fast-serial direction.
         if let Some(b) = self.board.as_mut() {
             let clk = ctx.clk;
-            if (oldpa ^ byte) & 0x20 != 0 {
-                b.drivesync_set_1571(clk, byte & 0x20 != 0);
-            }
-            if (oldpa ^ byte) & 0x04 != 0 {
-                b.glue1571_side_set(clk, ((byte >> 2) & 1) as i32);
+            if b.rotation.denise_port_a {
+                b.denise_port_a(clk, byte & ctx.via[VIA_DDRA]);
+            } else {
+                if (oldpa ^ byte) & 0x20 != 0 {
+                    b.drivesync_set_1571(clk, byte & 0x20 != 0);
+                }
+                if (oldpa ^ byte) & 0x04 != 0 {
+                    b.glue1571_side_set(clk, ((byte >> 2) & 1) as i32);
+                }
             }
             if (oldpa ^ byte) & 0x02 != 0 {
                 b.iec_fast_drive_direction(clk, byte & 2 != 0);
@@ -2556,8 +2578,12 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
         }
         if let Some(b) = self.board.as_mut() {
             let clk = ctx.clk;
-            b.drivesync_set_1571(clk, byte & 0x20 != 0);
-            b.glue1571_side_set(clk, ((byte >> 2) & 1) as i32);
+            if b.rotation.denise_port_a {
+                b.denise_port_a(clk, byte & ctx.via[VIA_DDRA]);
+            } else {
+                b.drivesync_set_1571(clk, byte & 0x20 != 0);
+                b.glue1571_side_set(clk, ((byte >> 2) & 1) as i32);
+            }
         }
     }
 

@@ -113,6 +113,9 @@ pub struct CustomRoms {
     pub kernal: Option<(String, Vec<u8>)>,
     /// A 16 or 32 KiB 1541 DOS for positions A and B.
     pub drive: [Option<(String, Vec<u8>)>; 2],
+    /// Fork, P6 — a 32 KiB DOS for a 1570/1571 at positions A and B, in force while the
+    /// position is a 1570/1571.
+    pub drive_157x: [Option<(String, Vec<u8>)>; 2],
     /// Fork, P6 — a fast-loader cartridge in the expansion port: kind, ROM name and its
     /// 8 KiB ROM (which stands in for the KERNAL while it is in).
     pub fastloader: Option<(trx64_core::fastloader::FastloaderKind, String, Vec<u8>)>,
@@ -139,6 +142,19 @@ impl CustomRoms {
             let d = if i == 0 { &mut machine.drive8 } else { &mut machine.drive_b };
             if d.set_rom_1541(r).is_ok() && d.powered() {
                 d.power_on_reset();
+            }
+        }
+    }
+
+    /// Fork, P6 — the chosen 1570/1571 DOS into each position that is a 1570/1571. Called by
+    /// `power_on` once the positions have their boards back and the ROM directory's 1570/1571
+    /// DOS is loaded (which it replaces), before the drives come back on.
+    pub fn apply_157x(&self, machine: &mut Machine) {
+        for (i, r) in self.drive_157x.iter().enumerate() {
+            let Some((_, r)) = r else { continue };
+            let d = if i == 0 { &mut machine.drive8 } else { &mut machine.drive_b };
+            if matches!(d.board(), trx64_core::drive::Board::B1570 | trx64_core::drive::Board::B1571) {
+                let _ = d.set_rom(r);
             }
         }
     }
@@ -352,6 +368,7 @@ impl Session {
         if let Some([_, b]) = types {
             let _ = machine.set_drive_board(trx64_core::drive::DrivePosition::B, b);
         }
+        self.custom_roms.apply_157x(&mut machine);
         let _ = machine.drive8.set_ram_expansion(self.ram_expansion_held[0]);
         let _ = machine.drive_b.set_ram_expansion(self.ram_expansion_held[1]);
         let _ = machine.drive8.set_mechanics(self.mechanics_held[0]);

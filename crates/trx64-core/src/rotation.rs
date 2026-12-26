@@ -156,6 +156,14 @@ stale_slot: Option<usize>,
     /// be different for D71 and G71?"). Set at attach from the write-back kind, by a restore
     /// from the checkpoint, cleared at detach.
     pub image_g71: bool,
+    /// Denise's VIA1 port A of a 1570/1571 (`drive_full.cpp` `via1.writePort`): its lines
+    /// start high, so a PA5 or PA2 left an input never switches 2 MHz or the side, and an
+    /// image with no second side keeps the head on side 0. Off by default, where VICE's rule
+    /// holds (a reset port reads as $00, so an input pin floating high is a change, and a D64
+    /// has an unformatted side 2). Set while DolphinDOS 3 is fitted: its 1541 ROM, which
+    /// Denise runs in a 1571, never makes port A an output, and VICE's rule puts it on side 2
+    /// at 2 MHz, where it reads nothing.
+    pub denise_port_a: bool,
     /// drivetypes.ts:528 — GCR_current_track_size (bytes).
     pub gcr_current_track_size: usize,
     /// drivetypes.ts:585 — GCR_image_loaded.
@@ -365,6 +373,7 @@ impl Rotation {
             stale_slot: None,
             side: 0,
             image_g71: false,
+            denise_port_a: false,
             gcr_current_track_size: 0,
             gcr_image_loaded: 0,
             complicated_image_loaded: 0,

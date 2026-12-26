@@ -6764,6 +6764,22 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_power", p, format!("DRIVE {unit} POWER"))
         }
+        // Fork — `drivetype [unit] [1541|1570|1571|1581]`: the drive's type
+        // (`session/drive_type`; the drive must be off). Alone: the drive's status.
+        "drivetype" => {
+            let mut unit = 8u64;
+            let mut kind = None;
+            for t in rest.iter().map(|t| t.to_ascii_lowercase()) {
+                match t.trim_start_matches("drive").parse::<u64>() {
+                    Ok(u) if (8..=11).contains(&u) => unit = u,
+                    _ => kind = Some(t),
+                }
+            }
+            match kind {
+                Some(k) => ("session/drive_type", json!({ "unit": unit, "type": k }), format!("DRIVE {unit} TYPE")),
+                None => ("session/drive_status", json!({ "unit": unit }), format!("DRIVE {unit}")),
+            }
+        }
         // Fork, P4 — `parallel [unit] [standard|off]`: the user-port parallel cable.
         "parallel" => {
             let unit = rest.iter().find_map(|u| u.trim_start_matches("drive").parse::<u64>().ok()).unwrap_or(8);
@@ -8355,7 +8371,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
 
         // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
         // `board` ("profdos-r3r4", "diskdemon", "phantom", "speeddos-expert", "supercard-plus",
-        // "turbotrans", "prologic", "prologic-classic", "none") fits or
+        // "turbotrans", "prologic", "prologic-classic", "dolphindos-v3", "none") fits or
         // removes it; `rom` is the board's own ROM file (Denise's "expanded" firmware) or "default" for the
         // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
@@ -8475,6 +8491,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     "driveboard": s.speeder_held[slot].name(),
                     "expanded": if s.speeder_held[slot] == SpeederKind::None { json!(null) } else { name(&s.speeder_roms[slot]) },
                     "drive": name(&s.custom_roms.drive[slot]),
+                    "drive1571": name(&s.custom_roms.drive_157x[slot]),
                     "kernal": name(&s.custom_roms.kernal),
                     "fastloader": s.custom_roms.fastloader.as_ref()
                         .map(|(k, n, _)| json!(format!("{} ({n})", k.name()))).unwrap_or(json!("none")),
@@ -8543,16 +8560,25 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 Ok((
                     read(&preset.kernal, "kernal", kernal_sizes)?,
                     read(&preset.drive, "drive", &[0x4000, 0x8000])?,
+                    read(&preset.drive1571, "drive1571", &[0x8000])?,
                     read(&preset.expanded, "expanded", board.rom_sizes())?,
                 ))
             })();
-            let (kernal, drive, expanded) = match roms {
+            let (kernal, drive, drive_157x, expanded) = match roms {
                 Ok(r) => r,
                 Err(e) => return Response::err(id, -32602, e),
             };
-            if *preset != stock && st.session.machine.drive(pos).board() != trx64_core::drive::Board::B1541 {
+            let drive_board = st.session.machine.drive(pos).board();
+            let fits = match drive_board {
+                trx64_core::drive::Board::B1541 => true,
+                // A 1570/1571 takes a preset made for it: one that names its DOS.
+                trx64_core::drive::Board::B1570 | trx64_core::drive::Board::B1571 => preset.drive1571.is_some(),
+                trx64_core::drive::Board::B1581 => false,
+            };
+            if *preset != stock && !fits {
                 return Response::err(id, -32602, format!(
-                    "session/speeder: drive {unit} is a {}; the presets are for a 1541", st.session.machine.drive(pos).board().name()
+                    "session/speeder: drive {unit} is a {}; this preset is for a 1541 (a 1570/1571 takes a preset with a drive1571 ROM)",
+                    drive_board.name()
                 ));
             }
             if cart.is_some() && st.session.machine.cartridge.is_some() {
@@ -8570,6 +8596,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             st.session.speeder_held[slot] = board;
             st.session.speeder_roms[slot] = expanded;
             st.session.custom_roms.drive[slot] = drive;
+            st.session.custom_roms.drive_157x[slot] = drive_157x;
             match cart {
                 Some(k) => {
                     let (n, b) = kernal.expect("checked: a cartridge preset names its ROM");
@@ -8662,7 +8689,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         }
 
         // Fork, P4 — ROMs of the user's choosing in place of the ROM directory's. `target`
-        // "kernal" (8 KiB) or "drive" (16/32 KiB 1541 DOS, `unit`), `path` a file or
+        // "kernal" (8 KiB) or "drive" (16/32 KiB 1541 DOS, `unit`; a 32 KiB DOS of its own
+        // while the unit is a 1570/1571), `path` a file or
         // "default" / null for the directory's. The choice is session configuration (kept
         // across power cycles); setting one power-cycles the machine so it boots on it.
         // Without `target`: what is in use.
@@ -8676,6 +8704,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     "kernal": name(&r.kernal),
                     "drive8": name(&r.drive[0]),
                     "driveB": name(&r.drive[1]),
+                    "drive8_1571": name(&r.drive_157x[0]),
+                    "driveB_1571": name(&r.drive_157x[1]),
                     "romDir": rom_dir().display().to_string(),
                 })
             };
@@ -8708,13 +8738,24 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                         Ok(p) => p,
                         Err(e) => return Response::err(id, -32602, format!("session/rom: {e}")),
                     };
-                    if let Some((_, b)) = &image {
-                        if b.len() != 0x4000 && b.len() != 0x8000 {
-                            return Response::err(id, -32602, format!("session/rom: a 1541 DOS is 16384 or 32768 bytes, this file is {}", b.len()));
-                        }
-                    }
                     let i = if pos == DrivePosition::A { 0 } else { 1 };
-                    st.session.custom_roms.drive[i] = image;
+                    let board = st.session.machine.drive(pos).board();
+                    if matches!(board, trx64_core::drive::Board::B1570 | trx64_core::drive::Board::B1571) {
+                        // Fork, P6 — a 1570/1571 takes its own 32 KiB DOS.
+                        if let Some((_, b)) = &image {
+                            if b.len() != 0x8000 {
+                                return Response::err(id, -32602, format!("session/rom: a {} DOS is 32768 bytes, this file is {}", board.name(), b.len()));
+                            }
+                        }
+                        st.session.custom_roms.drive_157x[i] = image;
+                    } else {
+                        if let Some((_, b)) = &image {
+                            if b.len() != 0x4000 && b.len() != 0x8000 {
+                                return Response::err(id, -32602, format!("session/rom: a 1541 DOS is 16384 or 32768 bytes, this file is {}", b.len()));
+                            }
+                        }
+                        st.session.custom_roms.drive[i] = image;
+                    }
                 }
                 other => return Response::err(id, -32602, format!("session/rom: unknown target '{other}' (kernal | drive)")),
             }
@@ -20559,6 +20600,52 @@ expanded = "pd/expanded.rom"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fork, P6 — a 1570/1571 takes a preset only when it names a `drive1571` DOS, and
+    /// `session/rom` gives a 1570/1571 its own 32 KiB DOS.
+    #[test]
+    fn a_1571_takes_a_preset_with_its_own_dos() {
+        let Some(st) = booted_state() else { return };
+        let dir = std::env::temp_dir().join(format!("trx64-speeders-1571-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dd.bin"), vec![0u8; 0x8000]).unwrap();
+        std::fs::write(dir.join("dd71.bin"), vec![0xa5u8; 0x8000]).unwrap();
+        std::fs::write(dir.join("speeders.toml"), r#"
+[dd3]
+parallel = "standard"
+driveram = "6000"
+driveboard = "dolphindos-v3"
+drive = "dd.bin"
+drive1571 = "dd71.bin"
+
+[for-1541]
+driveboard = "dolphindos-v3"
+drive = "dd.bin"
+"#).unwrap();
+        st.lock().unwrap().session.rom_dirs = vec![dir.clone()];
+        call(&st, "session/drive_power", json!({ "unit": 8, "on": false }));
+        call(&st, "session/drive_type", json!({ "unit": 8, "type": "1571" }));
+        call(&st, "session/drive_power", json!({ "unit": 8, "on": true }));
+
+        let e = call_err(&st, "session/speeder", json!({ "unit": 8, "preset": "for-1541" }));
+        assert!(e.message.contains("1571") && e.message.contains("drive1571"), "{}", e.message);
+        let r = call(&st, "session/speeder", json!({ "unit": 8, "preset": "dd3" }));
+        assert_eq!((r["driveboard"].as_str(), r["drive1571"].as_str()), (Some("dolphindos-v3"), Some("dd71.bin")), "{r}");
+        assert_eq!(r["driveram"], "6000");
+        assert_eq!(st.lock().unwrap().session.machine.drive8.board_1571().unwrap().rom()[0x1234], 0xa5, "the drive runs it");
+
+        // A 16 KiB file is a 1541 DOS: a 1571 refuses it, and takes 32 KiB as its own.
+        let small = dir.join("small.bin");
+        std::fs::write(&small, vec![0u8; 0x4000]).unwrap();
+        let e = call_err(&st, "session/rom", json!({ "target": "drive", "unit": 8, "path": small.to_str().unwrap() }));
+        assert!(e.message.contains("1571 DOS is 32768"), "{}", e.message);
+        let r = call(&st, "session/rom", json!({ "target": "drive", "unit": 8, "path": dir.join("dd.bin").to_str().unwrap() }));
+        assert!(r["drive8_1571"].as_str().unwrap().ends_with("dd.bin"), "{r}");
+        assert_eq!(st.lock().unwrap().session.machine.drive8.board_1571().unwrap().rom()[0x1234], 0, "now dd.bin");
+        assert_eq!(r["drive8"], "dd.bin", "the 1541's DOS stays the preset's: {r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Fork — drive mechanics: the verb and the RPC set them, a report changes nothing,
     /// they survive the C64's power cycle, and nonsense is refused.
     #[test]
@@ -21273,13 +21360,28 @@ expanded = "pd/expanded.rom"
         }
     }
 
+    /// Fork — `drivetype`: refused while the drive is on, switches it when off, and alone
+    /// shows the drive.
+    #[test]
+    fn the_drivetype_verb_switches_a_drive_that_is_off() {
+        let Some(st) = booted_state() else { return };
+        let out = mon_exec(&st, "drivetype 8 1571");
+        assert!(out.contains("switch it off"), "{out}");
+        mon_exec(&st, "drivepower 8 off");
+        let out = mon_exec(&st, "drivetype 1571");
+        assert!(out.contains("\"type\": \"1571\""), "{out}");
+        let out = mon_exec(&st, "drivetype");
+        assert!(out.contains("\"type\": \"1571\""), "{out}");
+        assert_eq!(call(&st, "session/state", json!({}))["drives"][0]["type"], json!("1571"));
+    }
+
     /// A forwarded verb must not hide one of the monitor's own verbs. The intercept runs
     /// FIRST, so any collision would silently shadow the native verb — and the failure
     /// would look like the native one had been deleted.
     #[test]
     fn a_forwarded_verb_never_shadows_a_monitor_verb() {
         let st = make_state();
-        for verb in ["mount", "eject", "umount", "drive", "cart", "drivepower", "recent", "tracering"] {
+        for verb in ["mount", "eject", "umount", "drive", "cart", "drivepower", "drivetype", "recent", "tracering"] {
             let native = mon(&st, verb);
             assert!(
                 native.as_ref().err().is_some_and(|e| e.starts_with("unknown command")),

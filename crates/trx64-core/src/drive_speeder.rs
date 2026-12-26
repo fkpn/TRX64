@@ -98,6 +98,14 @@
 //!   CRB (pia.rs). The cable ends at that PIA's port B instead of VIA1: CB2 going low
 //!   strobes the C64, the C64's strobe is a CB1 falling edge.
 //!
+//! # DolphinDOS 3 (Denise `speeder == 4`, and `5` in a 1570/1571)
+//!
+//! No board ROM: the DolphinDOS 3 DOS is the drive ROM (32 KiB, `$8000-$FFFF`). The board is
+//! a 6821 PIA at `$5000-$5FFF` (four registers, mirrored; in a 1570/1571 over the CIA's
+//! window there), whose port A takes the cable instead of VIA1 (or the 1571's CIA): CA2
+//! going low strobes the C64, the C64's strobe is a CA1 falling edge. The DOS keeps data in
+//! 8 KiB of drive RAM at `$6000` (`driveram 6000`).
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -159,6 +167,9 @@ pub enum SpeederKind {
     /// PIA at `$B800`, the cable on the PIA's port B.
     #[serde(rename = "prologic-classic")]
     PrologicClassic,
+    /// DolphinDOS 3 (Denise speeder 4): a 6821 PIA at `$5000` with the cable on port A.
+    #[serde(rename = "dolphindos-v3")]
+    DolphinDos3,
 }
 
 impl SpeederKind {
@@ -173,6 +184,7 @@ impl SpeederKind {
             SpeederKind::TurboTrans => "turbotrans",
             SpeederKind::Prologic => "prologic",
             SpeederKind::PrologicClassic => "prologic-classic",
+            SpeederKind::DolphinDos3 => "dolphindos-v3",
         }
     }
 
@@ -191,6 +203,7 @@ impl SpeederKind {
             "turbotrans" | "turbo-trans" | "tt" => Some(SpeederKind::TurboTrans),
             "prologic" | "prologic-dos" | "prologic-original" | "prologicdos" => Some(SpeederKind::Prologic),
             "prologic-classic" | "prologic-dos-classic" | "prologicclassic" => Some(SpeederKind::PrologicClassic),
+            "dolphindos-v3" | "dolphindos3" | "dolphin-dos-3" | "dolphin3" | "dd3" | "dolphindos-3" => Some(SpeederKind::DolphinDos3),
             _ => None,
         }
     }
@@ -198,7 +211,7 @@ impl SpeederKind {
     /// The board ROM sizes this kind takes (empty without a board).
     pub fn rom_sizes(self) -> &'static [usize] {
         match self {
-            SpeederKind::None => &[],
+            SpeederKind::None | SpeederKind::DolphinDos3 => &[],
             SpeederKind::ProfDosR3R4 => &[PROFDOS_ROM_SIZE, 2 * PROFDOS_ROM_SIZE],
             SpeederKind::DiskDemon => &[2 * PROFDOS_ROM_SIZE],
             SpeederKind::Phantom => &[crate::phantom::PHANTOM_ROM_SIZE],
@@ -210,11 +223,12 @@ impl SpeederKind {
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | prologic | prologic-classic | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | prologic | prologic-classic | dolphindos-v3 | none";
 
-    /// The drives a board fits: every board a 1541; the SuperCard+ a 1570/1571 too.
+    /// The drives a board fits: every board a 1541; the SuperCard+ and DolphinDOS 3 a
+    /// 1570/1571 too (Denise speeder 5 is DolphinDOS 3's 1571 board).
     pub fn fits_1571(self) -> bool {
-        matches!(self, SpeederKind::None | SpeederKind::SuperCardPlus)
+        matches!(self, SpeederKind::None | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3)
     }
 }
 
@@ -385,14 +399,41 @@ impl Speeder {
         Some(if self.kind == SpeederKind::Prologic { (v & !0xa0) | ((v & 0x20) << 2) | ((v & 0x80) >> 2) } else { v })
     }
 
-    /// Prologic Classic: a CPU read in `$B800-$B80F` (the clock register, or the PIA on
-    /// `cable`). `None`: the stock map decides. `peek`: no side effects.
-    pub(crate) fn classic_io_read(&mut self, addr: u16, cable: &mut crate::parallel::ParallelCable, peek: bool) -> Option<u8> {
+    /// The board's PIA takes the cable (Prologic Classic, DolphinDOS 3).
+    pub fn has_pia(&self) -> bool {
+        matches!(self.kind, SpeederKind::PrologicClassic | SpeederKind::DolphinDos3)
+    }
+
+    /// The cable is on the board PIA's port B (Prologic Classic), else port A.
+    fn pia_cable_b(&self) -> bool {
+        self.kind == SpeederKind::PrologicClassic
+    }
+
+    /// What the board PIA drives on the cable.
+    pub(crate) fn pia_cable_out(&self) -> u8 {
+        if self.pia_cable_b() {
+            self.pia.iob
+        } else {
+            self.pia.ioa
+        }
+    }
+
+    /// A CPU read of a board's PIA or registers (Prologic Classic `$B800-$B80F`, DolphinDOS 3
+    /// `$5000-$5FFF`), the PIA on `cable`. `None`: the rest of the map decides. `peek`: no
+    /// side effects.
+    pub(crate) fn pia_io_read(&mut self, addr: u16, cable: &mut crate::parallel::ParallelCable, peek: bool) -> Option<u8> {
+        let mut ports = BoardPiaPorts { cable, port_b: self.pia_cable_b() };
+        if self.kind == SpeederKind::DolphinDos3 {
+            if addr & 0xf000 != 0x5000 {
+                return None;
+            }
+            let reg = (addr & 3) as u8;
+            return Some(if peek { self.pia.peek(reg, &mut ports) } else { self.pia.read(reg, &mut ports) });
+        }
         if self.kind != SpeederKind::PrologicClassic || addr & 0xfff0 != 0xb800 {
             return None;
         }
         let reg = ((addr >> 2) & 3) as u8;
-        let mut ports = ClassicPorts { cable };
         match reg {
             0 => Some(self.pl_clock),
             1 => None,
@@ -401,8 +442,8 @@ impl Speeder {
         }
     }
 
-    /// Prologic Classic: a CPU write in `$B800-$B80F`. `true`: the board took it.
-    pub(crate) fn classic_io_write(
+    /// A CPU write to a board's PIA or registers. `true`: the board took it.
+    pub(crate) fn pia_io_write(
         &mut self,
         addr: u16,
         val: u8,
@@ -410,6 +451,14 @@ impl Speeder {
         clk: u64,
         speed_changed: &mut bool,
     ) -> bool {
+        let port_b = self.pia_cable_b();
+        if self.kind == SpeederKind::DolphinDos3 {
+            if addr & 0xf000 != 0x5000 {
+                return false;
+            }
+            self.pia.write((addr & 3) as u8, val, &mut BoardPiaPorts { cable, port_b });
+            return true;
+        }
         if self.kind != SpeederKind::PrologicClassic || addr & 0xfff0 != 0xb800 {
             return false;
         }
@@ -420,14 +469,21 @@ impl Speeder {
                 *speed_changed |= self.set_fast(val & 1 == 0, clk);
             }
             1 => self.pl_40 = val & 8 == 0,
-            _ => self.pia.write(reg, val, &mut ClassicPorts { cable }),
+            _ => self.pia.write(reg, val, &mut BoardPiaPorts { cable, port_b }),
         }
         true
     }
 
-    /// The C64's strobe reached a Prologic Classic: CB1 falls on the board's PIA.
-    pub(crate) fn classic_cb1_fall(&mut self, cable: &mut crate::parallel::ParallelCable) {
-        self.pia.cb1_in(false, &mut ClassicPorts { cable });
+    /// The C64's strobe reached the board's PIA: CB1 falls on a Prologic Classic, CA1 on a
+    /// DolphinDOS 3 (Denise `writeParallelHandshake`).
+    pub(crate) fn pia_strobe(&mut self, cable: &mut crate::parallel::ParallelCable) {
+        let port_b = self.pia_cable_b();
+        let mut ports = BoardPiaPorts { cable, port_b };
+        if port_b {
+            self.pia.cb1_in(false, &mut ports);
+        } else {
+            self.pia.ca1_in(false, &mut ports);
+        }
     }
 
     /// Power-on: the Turbo Trans RAM disk comes up cleared (Denise `Drive::power`).
@@ -631,7 +687,7 @@ impl Speeder {
             },
             // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
             // The Expert ROM sits under the RAM expansion ([`Self::low_rom`]).
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 => Access::Pass,
         }
     }
 
@@ -709,7 +765,7 @@ impl Speeder {
             }
             // `$B800` goes to [`Self::classic_io_write`] first.
             SpeederKind::PrologicClassic => Access::Pass,
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 => Access::Pass,
         }
     }
 
@@ -724,7 +780,7 @@ impl Speeder {
             },
             SpeederKind::TurboTrans => self.tt_read(drive_rom, addr),
             SpeederKind::Prologic | SpeederKind::PrologicClassic => self.prologic_rom(drive_rom, addr),
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => None,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 => None,
         }
     }
 
@@ -757,7 +813,7 @@ impl Speeder {
             tt_page: self.tt_page,
             pl_clock: self.pl_clock,
             pl_40: self.pl_40,
-            pia: (self.kind == SpeederKind::PrologicClassic).then_some(self.pia),
+            pia: self.has_pia().then_some(self.pia),
         }
     }
 
@@ -909,32 +965,38 @@ mod tests {
     }
 }
 
-/// The Prologic Classic's PIA as the board wires it: port B is the cable, CB2's fall is the
-/// strobe to the C64; port A is not connected.
-struct ClassicPorts<'a> {
+/// A board PIA as wired to the cable: one port (B on the Prologic Classic, A on DolphinDOS 3)
+/// is the cable, the same side's C2 going low strobes the C64; the other port is not
+/// connected.
+struct BoardPiaPorts<'a> {
     cable: &'a mut crate::parallel::ParallelCable,
+    port_b: bool,
 }
 
-impl crate::pia::PiaPorts for ClassicPorts<'_> {
+impl crate::pia::PiaPorts for BoardPiaPorts<'_> {
     fn read_port(&mut self, pia: &crate::pia::Pia, b: bool) -> u8 {
-        if !b {
-            return pia.ioa;
-        }
-        if self.cable.connected() {
+        let own = if b { pia.iob } else { pia.ioa };
+        if b == self.port_b && self.cable.connected() {
             self.cable.value()
         } else {
-            pia.iob
+            own
         }
     }
 
     fn write_port(&mut self, b: bool, value: u8) {
-        if b {
+        if b == self.port_b {
             self.cable.drive_value = value;
         }
     }
 
+    fn ca2_out(&mut self, high: bool) {
+        if !self.port_b && !high && self.cable.connected() {
+            self.cable.flags = self.cable.flags.saturating_add(1);
+        }
+    }
+
     fn cb2_out(&mut self, high: bool) {
-        if !high && self.cable.connected() {
+        if self.port_b && !high && self.cable.connected() {
             self.cable.flags = self.cable.flags.saturating_add(1);
         }
     }

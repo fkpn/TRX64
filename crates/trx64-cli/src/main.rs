@@ -88,7 +88,8 @@ struct Cli {
     /// Professional), `diskdemon`, `phantom`, `speeddos-expert` (the Expert Add-on ROM at
     /// $8000 over the SpeedDOS DOS in the drive ROM), `supercard-plus` (the copier board, also
     /// in a 1570/1571), `turbotrans` (the 512 KiB RAM disk, with `--fastloader turbotrans`),
-    /// `prologic` or `prologic-classic` (Prologic DOS);
+    /// `prologic` or `prologic-classic` (Prologic DOS), `dolphindos-v3` (a PIA, no board ROM;
+    /// also in a 1570/1571);
     /// with `--parallel-cable` and `--drive-ram`.
     /// Live: `/driveboard 8 <board> [rom]`.
     #[arg(long, value_name = "BOARD")]

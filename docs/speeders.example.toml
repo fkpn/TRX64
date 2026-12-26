@@ -9,9 +9,11 @@
 #   parallel   = "standard"              user-port parallel cable
 #   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
 #   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert" | "supercard-plus"
-#                | "turbotrans" | "prologic" | "prologic-classic"
+#                | "turbotrans" | "prologic" | "prologic-classic" | "dolphindos-v3"
 #   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
 #   drive      = file                    the drive DOS (Denise's 1541 slot)
+#   drive1571  = file                    the 32 KiB DOS for a 1570/1571 (Denise's 1571 slot);
+#                                        only a preset with it can be set on a 1570/1571
 #   kernal     = file                    the C64 KERNAL...
 #   fastloader = "profdos" | "turbotrans" | "prologic"
 #                                        ...or, with this, the ROM of an expansion-port cartridge
@@ -70,13 +72,18 @@ driveram = "4000,6000"
 kernal   = "DolphinDOS/DolphinDOSv2 Ultimate/kernal_userport.rom"
 drive    = "DolphinDOS/DolphinDOSv2 Ultimate/1541_or_II.rom"
 
-# Not built yet: the board's 6821 PIA at $5000 takes the cable in the drive.
-# [dolphindos-v3]
-# name       = "DolphinDOS 3"
-# parallel   = "standard"
-# driveboard = "dolphindos-v3"
-# kernal     = "DolphinDOS/DolphinDOSv3/kernal_userport_v2_will_be_used_in_v3_too.bin"
-# drive      = "DolphinDOS/DolphinDOSv3/1541_or_II_1570_1571.bin"
+# DolphinDOS 3: the board's 6821 PIA at $5000 takes the cable in the drive, and the DOS keeps
+# data in 8 KiB of drive RAM at $6000. No board ROM: the DOS is the drive ROM. The board also
+# fits a 1570/1571, which runs its own DolphinDOS 3 DOS (drive1571), or the 1541 one as
+# Denise does.
+[dolphindos-v3]
+name       = "DolphinDOS 3 (8 KiB drive RAM at $6000)"
+parallel   = "standard"
+driveram   = "6000"
+driveboard = "dolphindos-v3"
+kernal     = "DolphinDOS/DolphinDOSv3/kernal_userport_v2_will_be_used_in_v3_too.bin"
+drive      = "DolphinDOS/DolphinDOSv3/1541_or_II_1570_1571.bin"
+drive1571  = "DolphinDOS/DolphinDOSv3/1571-dolphin-dos-3.bin"
 
 # ── Professional DOS family: cable + $4000 RAM + the R3/R4 board ────────────────────────
 

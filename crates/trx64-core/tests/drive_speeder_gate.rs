@@ -334,6 +334,56 @@ fn the_prologic_classic_pia_carries_the_cable_and_its_strobes() {
 }
 
 #[test]
+fn the_dolphindos3_pia_at_5000_carries_the_cable_on_port_a() {
+    use trx64_core::drive::{Board, DrivePosition};
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    run(&mut m, 2_500_000);
+    m.drive8.set_parallel_cable(trx64_core::parallel::ParallelCableKind::Standard);
+    m.drive8.set_speeder(SpeederKind::DolphinDos3).expect("a 1541 takes it");
+    // The drive: PIA port A out = $3C, then a port-A read in CA2 pulse mode (the strobe).
+    let prog = [
+        0xA9, 0xFF, 0x8D, 0x00, 0x50, // LDA #$FF STA $5000  DDRA (CRA bit 2 clear)
+        0xA9, 0x2C, 0x8D, 0x01, 0x50, // LDA #$2C STA $5001  CRA: CA2 pulse, data, CA1 falling
+        0xA9, 0x3C, 0x8D, 0x04, 0x50, // LDA #$3C STA $5004  data (a mirror)
+        0xAD, 0x00, 0x5F, //             LDA $5F00  (pulses CA2 → C64 FLAG)
+        0x4C, 0x12, 0x03, //             JMP *
+    ];
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x03, 0xDD, // LDA #$00 STA $DD03  DDRB in
+        0xAD, 0x0D, 0xDD, //             C006: LDA $DD0D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $C006
+        0xAD, 0x01, 0xDD, //             LDA $DD01  (PC2 → the PIA's CA1)
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x16, 0xC0, //             JMP *
+    ];
+    m.poke(0xC0FF, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    drive_run(&mut m, &prog, 0x0312);
+    run(&mut m, 2_000);
+    assert_eq!(m.read_full(0xC0FF), 1, "the CA2 pulse reached the C64's FLAG");
+    assert_eq!(m.read_full(0xC0FE), 0x3c, "the PIA's port A is on the cable");
+    assert_ne!(m.drive8.drive_peek(0x5001) & 0x80, 0, "PC2 fell on the PIA's CA1");
+    assert_eq!(m.drive8.drive_peek(0x5000), 0x3c);
+
+    // A 1571 takes the board too: the PIA sits over the CIA at $5000.
+    let mut m = Machine::new();
+    m.set_drive_power(DrivePosition::A, false).unwrap();
+    m.set_drive_board(DrivePosition::A, Board::B1571).unwrap();
+    m.drive8.set_speeder(SpeederKind::DolphinDos3).expect("a 1571 takes it");
+    assert_eq!(m.drive8.drive_peek(0x5001), 0, "the PIA's CRA after reset");
+    assert!(m.drive8.board_1571().unwrap().rotation.denise_port_a, "VIA1 port A as Denise has it");
+    m.drive8.set_speeder(SpeederKind::None).unwrap();
+    assert!(!m.drive8.board_1571().unwrap().rotation.denise_port_a, "and VICE's rule without the board");
+    assert!(m.drive8.set_speeder(SpeederKind::PrologicClassic).is_err(), "no Prologic in a 1571");
+}
+
+#[test]
 fn the_supercard_rom_sits_at_1000_in_a_1541_and_a_1571() {
     use trx64_core::drive::Board;
     use trx64_core::drive::DrivePosition;

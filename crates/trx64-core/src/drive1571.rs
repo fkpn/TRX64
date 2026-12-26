@@ -91,6 +91,8 @@ struct Bus1571<'a> {
     rom: &'a [u8; 0x8000],
     /// A SuperCard+ board's ROM, read at `$1000-$17FF` (drive_speeder.rs).
     board_rom: Option<&'a [u8]>,
+    /// A DolphinDOS 3 board: its PIA at `$5000-$5FFF` (over the CIA there) and the cable.
+    board_pia: Option<(&'a mut crate::drive_speeder::Speeder, &'a mut crate::parallel::ParallelCable)>,
     via1: &'a mut ViaContext,
     via1_irq: &'a mut Via1Irq,
     iecbus: &'a mut IecbusT,
@@ -190,6 +192,12 @@ impl Bus1571<'_> {
 impl DriveCore6510Bus for Bus1571<'_> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        if let Some((s, c)) = self.board_pia.as_mut() {
+            if let Some(v) = s.pia_io_read(addr, c, false) {
+                *self.cpu_last_data = v;
+                return v;
+            }
+        }
         let v = match addr >> 8 {
             0x00..=0x0f => self.ram[(addr & 0x7ff) as usize],
             0x18..=0x1b => self.via1_with(|c, b| viacore::viacore_read(c, b, addr)),
@@ -218,6 +226,12 @@ impl DriveCore6510Bus for Bus1571<'_> {
     fn write(&mut self, addr: u16, val: u8) {
         // Every store puts its byte on the bus first (`drive_store_free`).
         *self.cpu_last_data = val;
+        if let Some((s, c)) = self.board_pia.as_mut() {
+            let mut changed = false;
+            if s.pia_io_write(addr, val, c, 0, &mut changed) {
+                return;
+            }
+        }
         match addr >> 8 {
             0x00..=0x0f => self.ram[(addr & 0x7ff) as usize] = val,
             0x18..=0x1b => self.via1_with(|c, b| viacore::viacore_store(c, b, addr, val)),
@@ -483,7 +497,9 @@ impl Drive1571 {
         self.iecbus = IecbusT::new_power_on();
         // The mechanism: what survives a reset, carried onto a fresh engine at clock 0.
         let (ht, side, freq) = (self.rotation.current_half_track, self.rotation.side, self.rotation.frequency);
+        let denise_port_a = self.rotation.denise_port_a;
         self.rotation = Rotation::new();
+        self.rotation.denise_port_a = denise_port_a;
         self.rotation.current_half_track = ht;
         self.rotation.side = side;
         self.rotation.frequency = freq;
@@ -567,6 +583,7 @@ impl Drive1571 {
         drv_port: u8,
         cpu_bus: u8,
         drv_bus: &[u8; crate::iec::IECBUS_NUM],
+        board_pia: Option<(&mut crate::drive_speeder::Speeder, &mut crate::parallel::ParallelCable)>,
     ) {
         self.number = number;
         self.advance_stop_clk(n, sync_factor_1mhz * self.clock_frequency);
@@ -591,6 +608,7 @@ impl Drive1571 {
             ram6: self.ram6,
             rom: &self.rom,
             board_rom: self.board_rom.as_deref().map(|r| &r[..]),
+            board_pia,
             via1: &mut self.via1,
             via1_irq: &mut self.via1_irq,
             iecbus: &mut self.iecbus,
@@ -1136,6 +1154,32 @@ mod tests {
         assert_eq!((r.freq, r.rot.frequency, r.rot.side), (1, 0, 0));
     }
 
+    /// `Rotation::denise_port_a` (a DolphinDOS 3 board): PA5 and PA2 act only as outputs, as
+    /// Denise's port A, whose lines start high, has it; a single-sided image stays on side 0.
+    #[test]
+    fn denise_port_a_takes_pa5_and_pa2_only_as_outputs() {
+        let mut r = Via1Rig::new();
+        r.rot.denise_port_a = true;
+        r.store(V_DDRA, 0x00);
+        r.store(V_PRA, 0x00);
+        assert_eq!((r.freq, r.rot.side), (1, 0), "inputs floating high switch nothing");
+        r.with(|c, b| b.undump_pra(c, 0x24));
+        assert_eq!((r.freq, r.rot.side), (1, 0), "nor does a restore of an input port");
+        r.store(V_DDRA, 0x24);
+        r.store(V_PRA, 0x24);
+        assert_eq!((r.freq, r.rot.frequency), (2, 1), "PA5 as an output: 2 MHz");
+        assert_eq!(r.rot.side, 0, "no image with a second side: side 0");
+        r.store(V_PRA, 0x00);
+        assert_eq!(r.freq, 1);
+        // A D71 takes PA2.
+        let d71 = vec![0u8; crate::gcr::D71_FILE_SIZE];
+        r.rot.attach_with_writeback(GcrImage::from_d71(&d71), 0, Some((d71.clone(), WritebackKind::D71, false)));
+        r.store(V_PRA, 0x04);
+        assert_eq!((r.rot.side, r.rot.track_idx()), (1, 34 + 70));
+        r.store(V_DDRA, 0x00);
+        assert_eq!(r.rot.side, 0, "PA2 back to an input: side 0");
+    }
+
     /// The IEC half of VIA1 is the 1541's and unchanged: a PB write folds the drive's line into
     /// the bus (`drv_data` holds `~byte`).
     #[test]
@@ -1191,6 +1235,7 @@ mod tests {
             ram6: false,
             rom: &d.rom,
             board_rom: None,
+            board_pia: None,
             via1: &mut d.via1,
             via1_irq: &mut d.via1_irq,
             iecbus: &mut d.iecbus,
@@ -1245,6 +1290,7 @@ mod tests {
                 ram6: r6,
                 rom: &d.rom,
                 board_rom: None,
+                board_pia: None,
                 via1: &mut d.via1,
                 via1_irq: &mut d.via1_irq,
                 iecbus: &mut d.iecbus,
@@ -1300,7 +1346,7 @@ mod tests {
             d.power_on(0);
             let bus = [0xffu8; crate::iec::IECBUS_NUM];
             for _ in 0..30 {
-                d.run_cycles(100_000, 66517, 0, 0x85, 0xff, &bus);
+                d.run_cycles(100_000, 66517, 0, 0x85, 0xff, &bus, None);
             }
             assert!(d.core.reg_pc >= 0x8000, "{name}: the CPU runs in the ROM, pc = {:#06x}", d.core.reg_pc);
             let text = String::from_utf8_lossy(&d.ram().iter().map(|&b| b & 0x7f).collect::<Vec<u8>>()).to_string();

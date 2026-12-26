@@ -553,8 +553,8 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
             }
         }
         if self.speeder.fitted() {
-            // Prologic Classic: its registers and PIA at $B800, the cable on the PIA.
-            if let Some(v) = self.speeder.classic_io_read(addr, self.parallel, false) {
+            // Prologic Classic, DolphinDOS 3: the board's registers and PIA, the cable on the PIA.
+            if let Some(v) = self.speeder.pia_io_read(addr, self.parallel, false) {
                 *self.cpu_last_data = v;
                 return v;
             }
@@ -652,7 +652,7 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         if self.speeder.fitted() {
             let clk = self.clk();
             let mut changed = false;
-            if self.speeder.classic_io_write(addr, val, self.parallel, clk, &mut changed) {
+            if self.speeder.pia_io_write(addr, val, self.parallel, clk, &mut changed) {
                 if changed {
                     self.speed_switched(clk);
                 }
@@ -1139,6 +1139,7 @@ impl Drive1541 {
                 b.set_number(self.dnr());
                 self.board_1571 = Some(b);
                 self.sync_board_1571_rom();
+                self.sync_parallel_end();
             }
             Board::B1541 => {
                 self.ram.fill(0);
@@ -1925,9 +1926,15 @@ impl Drive1541 {
     /// Where the cable ends in this drive — VIA1 port A, or a Prologic Classic's PIA port
     /// B — and what that end drives now.
     fn sync_parallel_end(&mut self) {
-        self.parallel.pia = self.speeder.kind == crate::drive_speeder::SpeederKind::PrologicClassic;
+        self.parallel.pia = self.speeder.has_pia();
+        // DolphinDOS 3's 1541 ROM in a 1571, as Denise runs it: VIA1 PA5/PA2 count only as
+        // outputs, and a single-sided image stays on side 0 (`Rotation::denise_port_a`).
+        let denise_port_a = self.speeder.kind == crate::drive_speeder::SpeederKind::DolphinDos3;
+        if let Some(b) = self.board_1571.as_mut() {
+            b.rotation.denise_port_a = denise_port_a;
+        }
         self.parallel.drive_value = if self.parallel.pia {
-            self.speeder.pia.iob
+            self.speeder.pia_cable_out()
         } else {
             (self.via1.via[viacore::VIA_PRA] | !self.via1.via[viacore::VIA_DDRA]) & 0xff
         };
@@ -1938,7 +1945,7 @@ impl Drive1541 {
     #[inline]
     pub(crate) fn parallel_active(&self) -> bool {
         self.parallel.connected()
-            && self.board_1571.is_none()
+            && (self.board_1571.is_none() || self.parallel.pia)
             && self.board_1581.is_none()
             && self.powered
             && !self.reset_held
@@ -1952,8 +1959,8 @@ impl Drive1541 {
             return;
         }
         if self.parallel.pia {
-            // Prologic Classic: the strobe is the board PIA's CB1 (Denise `pia.cb1In`).
-            self.speeder.classic_cb1_fall(&mut self.parallel);
+            // Prologic Classic, DolphinDOS 3: the strobe is the board PIA's CB1 / CA1.
+            self.speeder.pia_strobe(&mut self.parallel);
             return;
         }
         let clk = self.drive_clk;
@@ -2009,8 +2016,10 @@ impl Drive1541 {
         }
         if let Some(b) = self.board_1571.as_mut() {
             // Spec 924 — the 1570/1571, whose slice is scaled by its own `clock_frequency`.
+            // A DolphinDOS 3 board's PIA and the cable go along.
             let dnr = (self.unit - 8) as usize;
-            b.run_cycles(n, self.sync_factor, dnr, self.iec_drv_port, self.iec_cpu_bus, &self.iec_drv_bus);
+            let pia = self.speeder.has_pia().then_some((&mut self.speeder, &mut self.parallel));
+            b.run_cycles(n, self.sync_factor, dnr, self.iec_drv_port, self.iec_cpu_bus, &self.iec_drv_bus, pia);
             self.drive_clk = b.drive_clk;
             return;
         }
@@ -2850,6 +2859,11 @@ impl Drive1541 {
     /// without their port hooks, so a peek never turns the disk, clears
     /// byte_ready/IFR or dispatches a timer alarm. Read-inspect only.
     pub fn drive_peek(&self, addr: u16) -> u8 {
+        if self.speeder.has_pia() {
+            if let Some(v) = self.speeder.clone().pia_io_read(addr, &mut self.parallel.clone(), true) {
+                return v;
+            }
+        }
         if let Some(b) = &self.board_1581 {
             return b.peek(addr);
         }
@@ -2865,11 +2879,6 @@ impl Drive1541 {
             }
             if addr & 0xc000 == 0x4000 {
                 return if addr & 0x2000 != 0 { p.ram[(addr & 0x1fff) as usize] } else { self.cpu_last_data };
-            }
-        }
-        if self.speeder.kind == crate::drive_speeder::SpeederKind::PrologicClassic {
-            if let Some(v) = self.speeder.clone().classic_io_read(addr, &mut self.parallel.clone(), true) {
-                return v;
             }
         }
         if let Some(v) = self.speeder.peek(&self.rom, addr) {
