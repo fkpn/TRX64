@@ -15,6 +15,9 @@ pub(crate) struct Ports1571<'a> {
     /// `fast_drive_direction[number]` (c64fastiec.c:43): PA1 of VIA1, set by `store_pra`.
     pub fast_dir: &'a bool,
     pub fast_log: &'a mut FastSerialLog,
+    /// Fork, P4 — the user-port parallel cable on port B (cia1571d.c with a parallel cable,
+    /// Denise `cia.readPort`): `None` without one, or where a board takes the cable.
+    pub cable: Option<&'a mut crate::parallel::ParallelCable>,
 }
 
 impl CiaBackend for Ports1571<'_> {
@@ -24,10 +27,26 @@ impl CiaBackend for Ports1571<'_> {
         (0xff & !c[CIA_DDRA]) | (c[CIA_PRA] & c[CIA_DDRA])
     }
 
-    /// cia1571d.c:235-248 read_ciapb: no parallel cable, `byte = 0xff`.
+    /// cia1571d.c:235-248 read_ciapb: no parallel cable, `byte = 0xff`; with one, the cable.
     fn read_pb(&mut self, pins: &CiaPins) -> u8 {
         let c = &pins.c_cia;
-        (0xff & !c[CIA_DDRB]) | (c[CIA_PRB] & c[CIA_DDRB])
+        let byte = self.cable.as_deref_mut().map(|p| p.drive_read(false)).unwrap_or(0xff);
+        (byte & !c[CIA_DDRB]) | (c[CIA_PRB] & c[CIA_DDRB])
+    }
+
+    /// cia1571d.c store_ciapb: the port's output onto the cable.
+    fn store_pb(&mut self, _clk: u64, byte: u8, _pins: &CiaPins) {
+        if let Some(p) = self.cable.as_deref_mut() {
+            p.drive_write(byte, false);
+        }
+    }
+
+    /// cia1571d.c pulse_ciapc: PC, low for a cycle after each port-B access, is the
+    /// cable's handshake to the C64's FLAG.
+    fn pulse_pc(&mut self, _rclk: u64, _pins: &CiaPins) {
+        if let Some(p) = self.cable.as_deref_mut() {
+            p.flags = p.flags.saturating_add(1);
+        }
     }
 
     /// cia1571d.c:259-266 store_sdr → c64fastiec.c:100-110 iec_fast_drive_write: the byte
@@ -91,8 +110,9 @@ struct Bus1571<'a> {
     rom: &'a [u8; 0x8000],
     /// A SuperCard+ board's ROM, read at `$1000-$17FF` (drive_speeder.rs).
     board_rom: Option<&'a [u8]>,
-    /// A DolphinDOS 3 board: its PIA at `$5000-$5FFF` (over the CIA there) and the cable.
-    board_pia: Option<(&'a mut crate::drive_speeder::Speeder, &'a mut crate::parallel::ParallelCable)>,
+    /// The speeder board and the cable: a DolphinDOS 3 board's PIA at `$5000-$5FFF` (over
+    /// the CIA there), ProfDOS R5/R6's encoder at `$6000-$7FFF`, the cable on the CIA.
+    board: Option<(&'a mut crate::drive_speeder::Speeder, &'a mut crate::parallel::ParallelCable)>,
     via1: &'a mut ViaContext,
     via1_irq: &'a mut Via1Irq,
     iecbus: &'a mut IecbusT,
@@ -157,11 +177,18 @@ impl Bus1571<'_> {
         r
     }
 
+    /// The cable on the CIA's port B: plugged in, and no board PIA takes it.
+    #[inline]
+    fn cia_cable<'b>(board: &'b mut Option<(&mut crate::drive_speeder::Speeder, &mut crate::parallel::ParallelCable)>) -> Option<&'b mut crate::parallel::ParallelCable> {
+        board.as_mut().map(|(_, c)| &mut **c).filter(|c| c.connected() && !c.pia)
+    }
+
     #[inline]
     fn cia_read(&mut self, addr: u16) -> u8 {
         let clk = self.clk();
         self.cia.clk = clk;
-        let mut p = Ports1571 { fast_dir: &*self.fast_dir, fast_log: &mut *self.fast_log };
+        let cable = Self::cia_cable(&mut self.board);
+        let mut p = Ports1571 { fast_dir: &*self.fast_dir, fast_log: &mut *self.fast_log, cable };
         self.cia.read(&mut p, addr)
     }
 
@@ -169,7 +196,8 @@ impl Bus1571<'_> {
     fn cia_store(&mut self, addr: u16, val: u8) {
         let clk = self.clk();
         self.cia.clk = clk;
-        let mut p = Ports1571 { fast_dir: &*self.fast_dir, fast_log: &mut *self.fast_log };
+        let cable = Self::cia_cable(&mut self.board);
+        let mut p = Ports1571 { fast_dir: &*self.fast_dir, fast_log: &mut *self.fast_log, cable };
         self.cia.store(&mut p, addr, val);
     }
 
@@ -192,8 +220,13 @@ impl Bus1571<'_> {
 impl DriveCore6510Bus for Bus1571<'_> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
-        if let Some((s, c)) = self.board_pia.as_mut() {
-            if let Some(v) = s.pia_io_read(addr, c, false) {
+        let clk = self.clk();
+        if let Some((s, c)) = self.board.as_mut() {
+            let v = match s.pia_io_read(addr, c, false) {
+                Some(v) => Some(v),
+                None => s.read_157x(self.rom, addr, Some(&mut **c), clk, true),
+            };
+            if let Some(v) = v {
                 *self.cpu_last_data = v;
                 return v;
             }
@@ -226,9 +259,10 @@ impl DriveCore6510Bus for Bus1571<'_> {
     fn write(&mut self, addr: u16, val: u8) {
         // Every store puts its byte on the bus first (`drive_store_free`).
         *self.cpu_last_data = val;
-        if let Some((s, c)) = self.board_pia.as_mut() {
+        let clk = self.clk();
+        if let Some((s, c)) = self.board.as_mut() {
             let mut changed = false;
-            if s.pia_io_write(addr, val, c, 0, &mut changed) {
+            if s.pia_io_write(addr, val, c, 0, &mut changed) || s.write_157x(addr, val, Some(&mut **c), clk) {
                 return;
             }
         }
@@ -294,8 +328,13 @@ impl Bus1571<'_> {
         self.via2_with(|c, b| viacore::run_pending_alarms(c, b, clk, 0));
         if clk >= self.cia.next_alarm_clk() {
             self.cia.clk = clk;
-            let mut p = Ports1571 { fast_dir: &*self.fast_dir, fast_log: &mut *self.fast_log };
+            let cable = Self::cia_cable(&mut self.board);
+            let mut p = Ports1571 { fast_dir: &*self.fast_dir, fast_log: &mut *self.fast_log, cable };
             self.cia.process_alarms(&mut p, clk);
+        }
+        // A ProSpeed board's 8520.
+        if let Some((s, c)) = self.board.as_mut() {
+            s.ps_alarms(clk, c);
         }
     }
 
@@ -528,7 +567,7 @@ impl Drive1571 {
         self.cia.myname = name;
         self.cia.clk = 0;
         {
-            let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log };
+            let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log, cable: None };
             self.cia.reset(&mut p);
         }
         self.cia.irq_events.clear();
@@ -583,7 +622,7 @@ impl Drive1571 {
         drv_port: u8,
         cpu_bus: u8,
         drv_bus: &[u8; crate::iec::IECBUS_NUM],
-        board_pia: Option<(&mut crate::drive_speeder::Speeder, &mut crate::parallel::ParallelCable)>,
+        board: Option<(&mut crate::drive_speeder::Speeder, &mut crate::parallel::ParallelCable)>,
     ) {
         self.number = number;
         self.advance_stop_clk(n, sync_factor_1mhz * self.clock_frequency);
@@ -608,7 +647,7 @@ impl Drive1571 {
             ram6: self.ram6,
             rom: &self.rom,
             board_rom: self.board_rom.as_deref().map(|r| &r[..]),
-            board_pia,
+            board,
             via1: &mut self.via1,
             via1_irq: &mut self.via1_irq,
             iecbus: &mut self.iecbus,
@@ -657,6 +696,20 @@ impl Drive1571 {
         for (level, rclk) in cia.irq_events.drain(..) {
             int.set_irq(2, level, rclk);
         }
+    }
+
+    /// Fork, P4 — the C64's PC2 strobe on the cable reaches the CIA's FLAG (Denise
+    /// `cia.setFlag()`), at the drive clock the catch-up reached.
+    pub(crate) fn parallel_flag(&mut self) {
+        self.cia.clk = self.core.clk;
+        self.cia.set_flag();
+        Self::drain_cia_events(&mut self.int, &mut self.cia);
+    }
+
+    /// Fork, P4 — what the CIA's port B drives onto the cable (inputs pulled up).
+    pub(crate) fn cia_pb_out(&self) -> u8 {
+        let c = &self.cia.c_cia;
+        c[CIA_PRB] | !c[CIA_DDRB]
     }
 
     /// A falling-or-rising ATN edge on VIA1 CA1 (iecbus.c:264-266), at drive clock `clk`.
@@ -810,7 +863,7 @@ impl Drive1571 {
     /// interrupt source as the run loop would hand it.
     pub(crate) fn snapshot_write_cia(&mut self, s: &mut crate::vice_snapshot_stream::SnapshotT) {
         self.cia.clk = self.core.clk;
-        let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log };
+        let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log, cable: None };
         self.cia.snapshot_write_module(&mut p, s);
         Self::drain_cia_events(&mut self.int, &mut self.cia);
     }
@@ -821,7 +874,7 @@ impl Drive1571 {
     pub(crate) fn snapshot_read_cia(&mut self, s: &mut crate::vice_snapshot_stream::SnapshotT) -> Result<(), String> {
         self.cia.clk = self.core.clk;
         let irq = {
-            let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log };
+            let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log, cable: None };
             self.cia.snapshot_read_module(&mut p, s)?
         };
         let evs: Vec<(bool, u64)> = self.cia.irq_events.drain(..).collect();
@@ -902,24 +955,24 @@ mod tests {
             let mut log = FastSerialLog::default();
             let dir = true;
             cia.clk = 0;
-            cia.reset(&mut Ports1571 { fast_dir: &dir, fast_log: &mut log });
+            cia.reset(&mut Ports1571 { fast_dir: &dir, fast_log: &mut log, cable: None });
             cia.irq_events.clear();
             Rig { cia, dir, log }
         }
         fn store(&mut self, clk: u64, addr: u16, v: u8) {
             self.cia.clk = clk;
-            self.cia.store(&mut Ports1571 { fast_dir: &self.dir, fast_log: &mut self.log }, addr, v);
+            self.cia.store(&mut Ports1571 { fast_dir: &self.dir, fast_log: &mut self.log, cable: None }, addr, v);
         }
         fn read(&mut self, clk: u64, addr: u16) -> u8 {
             self.cia.clk = clk;
-            self.cia.read(&mut Ports1571 { fast_dir: &self.dir, fast_log: &mut self.log }, addr)
+            self.cia.read(&mut Ports1571 { fast_dir: &self.dir, fast_log: &mut self.log, cable: None }, addr)
         }
         /// Run the alarms cycle by cycle up to `to`.
         fn run(&mut self, from: u64, to: u64) {
             for c in from..=to {
                 self.cia.clk = c;
                 if c >= self.cia.next_alarm_clk() {
-                    self.cia.process_alarms(&mut Ports1571 { fast_dir: &self.dir, fast_log: &mut self.log }, c);
+                    self.cia.process_alarms(&mut Ports1571 { fast_dir: &self.dir, fast_log: &mut self.log, cable: None }, c);
                 }
             }
         }
@@ -1235,7 +1288,7 @@ mod tests {
             ram6: false,
             rom: &d.rom,
             board_rom: None,
-            board_pia: None,
+            board: None,
             via1: &mut d.via1,
             via1_irq: &mut d.via1_irq,
             iecbus: &mut d.iecbus,
@@ -1290,7 +1343,7 @@ mod tests {
                 ram6: r6,
                 rom: &d.rom,
                 board_rom: None,
-                board_pia: None,
+                board: None,
                 via1: &mut d.via1,
                 via1_irq: &mut d.via1_irq,
                 iecbus: &mut d.iecbus,

@@ -384,6 +384,152 @@ fn the_dolphindos3_pia_at_5000_carries_the_cable_on_port_a() {
 }
 
 #[test]
+fn the_profdos_r5r6_board_and_the_cable_on_a_1571_cia() {
+    use trx64_core::drive::{Board, DrivePosition};
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    assert!(m.drive8.set_speeder(SpeederKind::ProfDosR5R6).is_err(), "a 1541 takes no R5/R6 board");
+    m.set_drive_power(DrivePosition::A, false).unwrap();
+    m.set_drive_board(DrivePosition::A, Board::B1571).unwrap();
+    if m.drive8.load_rom_1571(&dir, false).is_err() {
+        return;
+    }
+    m.set_drive_power(DrivePosition::A, true).unwrap();
+    run(&mut m, 2_500_000);
+
+    // The board: the GCR encoder over its 8 KiB ROM at $6000-$7FFF.
+    let rom: Vec<u8> = (0..0x2000).map(|i| (i * 7 + 3) as u8).collect();
+    m.drive8.set_speeder(SpeederKind::ProfDosR5R6).expect("a 1571 takes it");
+    m.drive8.set_speeder_rom(Some(rom.clone())).unwrap();
+    assert_eq!(m.drive8.drive_peek(0x6123), rom[0x123]);
+    assert_eq!(m.drive8.drive_peek(0x7005), rom[0x1005], "$7000: the nibble lines from nibble 0");
+
+    // The cable on the CIA's port B: a port-B write pulses PC (the C64's FLAG), the C64's
+    // $DD01 read pulses PC2 (the CIA's FLAG).
+    m.drive8.set_parallel_cable(trx64_core::parallel::ParallelCableKind::Standard);
+    let prog = [
+        0x78, //                         0300: SEI
+        0xA9, 0xFF, 0x8D, 0x03, 0x40, // LDA #$FF STA $4003  DDRB out
+        0xA9, 0x3C, 0x8D, 0x01, 0x40, // LDA #$3C STA $4001  (PC → the C64's FLAG)
+        0xAD, 0x0D, 0x40, //             030B: LDA $400D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $030B
+        0x8D, 0x00, 0x07, //             STA $0700
+        0x4C, 0x15, 0x03, //             JMP *
+    ];
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x03, 0xDD, // LDA #$00 STA $DD03  DDRB in
+        0xAD, 0x0D, 0xDD, //             C006: LDA $DD0D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $C006
+        0xAD, 0x01, 0xDD, //             LDA $DD01  (PC2 → the CIA's FLAG)
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x16, 0xC0, //             JMP *
+    ];
+    m.drive8.drive_ram_write(0x0700, 0);
+    for (i, b) in prog.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.poke(0xC0FF, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    {
+        let b = m.drive8.board_1571_mut().unwrap();
+        b.core.reg_pc = 0x0300;
+        b.core.reg_p |= 0x04;
+    }
+    run(&mut m, 20_000);
+    assert_eq!(m.read_full(0xC0FF), 1, "the CIA's PC reached the C64's FLAG");
+    assert_eq!(m.read_full(0xC0FE), 0x3c, "the CIA's port B is on the cable");
+    assert_eq!(m.drive8.drive_peek(0x0700), 0x10, "PC2 reached the CIA's FLAG");
+}
+
+#[test]
+fn the_prospeed_board_banks_its_rom_and_carries_the_cable_on_its_8520() {
+    use trx64_core::drive::{Board, DrivePosition};
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    assert!(m.drive8.set_speeder(SpeederKind::ProSpeed1571).is_err(), "a 1541 takes no ProSpeed");
+    m.set_drive_power(DrivePosition::A, false).unwrap();
+    m.set_drive_board(DrivePosition::A, Board::B1571).unwrap();
+    if m.drive8.load_rom_1571(&dir, false).is_err() {
+        return;
+    }
+    m.set_drive_power(DrivePosition::A, true).unwrap();
+    run(&mut m, 2_500_000);
+    let stock_a123 = m.drive8.drive_peek(0xa123);
+    let rom: Vec<u8> = (0..0x10000usize).map(|i| ((i >> 8) as u8) ^ (i as u8).rotate_left(3)).collect();
+    m.drive8.set_speeder(SpeederKind::ProSpeed1571).expect("a 1571 takes it");
+    assert!(m.drive8.set_speeder_rom(Some(vec![0; 0x8000])).is_err(), "the ROM is 64 KiB");
+    m.drive8.set_speeder_rom(Some(rom.clone())).unwrap();
+    // Port A floats high: the upper bank, the copy window shut, 40 tracks' top page.
+    assert_eq!(m.drive8.drive_peek(0xa123), rom[0xa123]);
+    assert_eq!(m.drive8.drive_peek(0xc123), rom[0xc123]);
+    assert_eq!(m.drive8.drive_peek(0xfa00), rom[0xfa00]);
+    assert_eq!(m.drive8.drive_peek(0x8100), 0, "the RAM at $8000");
+
+    // The cable on the 8520's port B, then port A = $01: the lower bank, the RAM hidden.
+    m.drive8.set_parallel_cable(trx64_core::parallel::ParallelCableKind::Standard);
+    let prog = [
+        0x78, //                         0300: SEI
+        0xA9, 0xFF, 0x8D, 0x23, 0x9E, // LDA #$FF STA $9E23  DDRB out
+        0xA9, 0x3C, 0x8D, 0x21, 0x9E, // LDA #$3C STA $9E21  (PC → the C64's FLAG)
+        0xAD, 0x2D, 0x9E, //             030B: LDA $9E2D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $030B
+        0x8D, 0x00, 0x07, //             STA $0700
+        0xA9, 0xFF, 0x8D, 0x22, 0x9E, // LDA #$FF STA $9E22  DDRA out
+        0xA9, 0x01, 0x8D, 0x20, 0x9E, // LDA #$01 STA $9E20  port A
+        0xA9, 0x77, 0x8D, 0x00, 0x81, // LDA #$77 STA $8100  the RAM takes it, hidden
+        0x4C, 0x24, 0x03, //             JMP *
+    ];
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x03, 0xDD, // LDA #$00 STA $DD03  DDRB in
+        0xAD, 0x0D, 0xDD, //             C006: LDA $DD0D
+        0x29, 0x10, //                   AND #$10
+        0xF0, 0xF9, //                   BEQ $C006
+        0xAD, 0x01, 0xDD, //             LDA $DD01  (PC2 → the 8520's FLAG)
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x16, 0xC0, //             JMP *
+    ];
+    m.drive8.drive_ram_write(0x0700, 0);
+    for (i, b) in prog.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.poke(0xC0FF, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    {
+        let b = m.drive8.board_1571_mut().unwrap();
+        b.core.reg_pc = 0x0300;
+        b.core.reg_p |= 0x04;
+    }
+    run(&mut m, 20_000);
+    assert_eq!(m.read_full(0xC0FF), 1, "the 8520's PC reached the C64's FLAG");
+    assert_eq!(m.read_full(0xC0FE), 0x3c, "its port B is on the cable");
+    assert_eq!(m.drive8.drive_peek(0x0700), 0x10, "PC2 reached the 8520's FLAG");
+    assert_eq!(m.drive8.board_1571().unwrap().core.reg_pc, 0x0324, "the drive program ran");
+    assert_eq!(m.drive8.drive_peek(0xa123), rom[0x2123], "port A $01: the lower bank");
+    assert_eq!(m.drive8.drive_peek(0x8100), rom[0x0100], "the RAM hidden");
+
+    // The board's RAM and 8520 ride a checkpoint.
+    let bytes = m.drive8.prospeed_bytes().expect("ProSpeed fitted");
+    assert_eq!(bytes[0x100], 0x77, "the hidden RAM took the write");
+    m.drive8.set_speeder(SpeederKind::None).unwrap();
+    assert!(m.drive8.prospeed_bytes().is_none());
+    assert_eq!(m.drive8.drive_peek(0xa123), stock_a123, "the stock 1571 ROM without the board");
+    m.drive8.set_speeder(SpeederKind::ProSpeed1571).unwrap();
+    m.drive8.restore_prospeed_bytes(Some(&bytes)).unwrap();
+    assert_eq!(m.drive8.prospeed_bytes().unwrap(), bytes);
+}
+
+#[test]
 fn the_supercard_rom_sits_at_1000_in_a_1541_and_a_1571() {
     use trx64_core::drive::Board;
     use trx64_core::drive::DrivePosition;

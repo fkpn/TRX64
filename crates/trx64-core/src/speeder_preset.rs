@@ -45,6 +45,8 @@ pub struct Preset {
     /// The C64 KERNAL; left out: the ROM directory's. With `fastloader` it goes into that
     /// cartridge instead of the KERNAL socket.
     pub kernal: Option<String>,
+    /// The C64 BASIC (8 KiB); left out: the ROM directory's.
+    pub basic: Option<String>,
     /// An expansion-port fast-loader cartridge: "profdos". Its ROM is `kernal`.
     pub fastloader: Option<String>,
 }

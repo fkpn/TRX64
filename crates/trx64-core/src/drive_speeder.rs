@@ -170,6 +170,14 @@ pub enum SpeederKind {
     /// DolphinDOS 3 (Denise speeder 4): a 6821 PIA at `$5000` with the cable on port A.
     #[serde(rename = "dolphindos-v3")]
     DolphinDos3,
+    /// Professional DOS R5/R6 1571 (Denise speeder 8/9): a 1570/1571 board with the R4's GCR
+    /// encoder at `$6000-$7FFF` over its 8 KiB ROM; the 1571's own 2 MHz, the cable on its CIA.
+    #[serde(rename = "profdos-r5r6", alias = "profdos-r6")]
+    ProfDosR5R6,
+    /// ProSpeed 1571 GTI v2.0 (Denise speeder 13): a 1570/1571 board with a 64 KiB ROM and
+    /// an 8520 at `$9E20` whose port A switches the ROM and port B is the cable.
+    #[serde(rename = "prospeed-1571")]
+    ProSpeed1571,
 }
 
 impl SpeederKind {
@@ -185,6 +193,8 @@ impl SpeederKind {
             SpeederKind::Prologic => "prologic",
             SpeederKind::PrologicClassic => "prologic-classic",
             SpeederKind::DolphinDos3 => "dolphindos-v3",
+            SpeederKind::ProfDosR5R6 => "profdos-r5r6",
+            SpeederKind::ProSpeed1571 => "prospeed-1571",
         }
     }
 
@@ -204,6 +214,8 @@ impl SpeederKind {
             "prologic" | "prologic-dos" | "prologic-original" | "prologicdos" => Some(SpeederKind::Prologic),
             "prologic-classic" | "prologic-dos-classic" | "prologicclassic" => Some(SpeederKind::PrologicClassic),
             "dolphindos-v3" | "dolphindos3" | "dolphin-dos-3" | "dolphin3" | "dd3" | "dolphindos-3" => Some(SpeederKind::DolphinDos3),
+            "prospeed-1571" | "prospeed" | "prospeed-gti" | "prospeed-1571-gti" | "prospeed1571" => Some(SpeederKind::ProSpeed1571),
+            "profdos-r5r6" | "profdos-r6" | "profdos-r5" | "profdos-1571" | "profdos-r6-1571" | "profdos-r5-1571" => Some(SpeederKind::ProfDosR5R6),
             _ => None,
         }
     }
@@ -219,16 +231,31 @@ impl SpeederKind {
             SpeederKind::SuperCardPlus => &[0x800, 0x1000, 0x2000],
             SpeederKind::TurboTrans => &[0x8000],
             SpeederKind::Prologic | SpeederKind::PrologicClassic => &[PROFDOS_ROM_SIZE],
+            SpeederKind::ProfDosR5R6 => &[0x2000, PROFDOS_ROM_SIZE],
+            SpeederKind::ProSpeed1571 => &[PROSPEED_ROM_SIZE],
         }
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | prologic | prologic-classic | dolphindos-v3 | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | prologic | prologic-classic | dolphindos-v3 | profdos-r5r6 | prospeed-1571 | none";
 
-    /// The drives a board fits: every board a 1541; the SuperCard+ and DolphinDOS 3 a
-    /// 1570/1571 too (Denise speeder 5 is DolphinDOS 3's 1571 board).
+    /// The drives a board fits: every board but ProfDOS R5/R6 and ProSpeed a 1541; the
+    /// SuperCard+, DolphinDOS 3 (Denise speeder 5 is its 1571 board), ProfDOS R5/R6 and
+    /// ProSpeed a 1570/1571.
     pub fn fits_1571(self) -> bool {
-        matches!(self, SpeederKind::None | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3)
+        matches!(
+            self,
+            SpeederKind::None
+                | SpeederKind::SuperCardPlus
+                | SpeederKind::DolphinDos3
+                | SpeederKind::ProfDosR5R6
+                | SpeederKind::ProSpeed1571
+        )
+    }
+
+    /// See [`Self::fits_1571`].
+    pub fn fits_1541(self) -> bool {
+        !matches!(self, SpeederKind::ProfDosR5R6 | SpeederKind::ProSpeed1571)
     }
 }
 
@@ -261,6 +288,10 @@ pub struct SpeederState {
     /// Prologic Classic: the board's PIA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pia: Option<crate::pia::Pia>,
+    /// ProSpeed 1571: the control latch (the 8520's port A). Its CIA is in the checkpoint
+    /// apart ([`Speeder::prospeed_cia_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ps_control: Option<u8>,
 }
 
 fn is_zero(v: &u8) -> bool {
@@ -311,6 +342,62 @@ pub struct Speeder {
     pl_40: bool,
     /// Prologic Classic: the board's 6821 PIA.
     pub(crate) pia: crate::pia::Pia,
+    /// ProSpeed 1571: the control latch, the 8520's port A (Denise `proSpeedControl`).
+    ps_control: u8,
+    /// ProSpeed 1571: the board's 8520, while that board is fitted.
+    ps_cia: Option<BoardCia>,
+    /// ProSpeed 1571: 8 KiB of RAM at `$8000-$9FFF` (Denise's drive RAM `$8000-$9FFF`, which
+    /// only this board maps in a 1571). Its DOS keeps the cable switch in it (`$9ED8`).
+    ps_ram: Option<Arc<Vec<u8>>>,
+}
+
+/// A board's own CIA (`CiaCore` has no `Debug`).
+#[derive(Clone)]
+pub(crate) struct BoardCia(Box<crate::ciacore::CiaCore>);
+
+impl std::fmt::Debug for BoardCia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoardCia")
+    }
+}
+
+/// ProSpeed 1571 GTI: its ROM is 64 KiB.
+pub const PROSPEED_ROM_SIZE: usize = 0x10000;
+
+/// The ProSpeed 8520's ports (Denise `ciaSpeeder.readPort` / `writePort`): port A the
+/// control latch, port B the cable, PC its handshake to the C64's FLAG.
+struct ProSpeedPorts<'a> {
+    control: &'a mut u8,
+    cable: Option<&'a mut crate::parallel::ParallelCable>,
+}
+
+impl crate::ciacore::CiaBackend for ProSpeedPorts<'_> {
+    fn read_pa(&mut self, pins: &crate::ciacore::CiaPins) -> u8 {
+        let c = &pins.c_cia;
+        c[crate::ciacore::CIA_PRA] | !c[crate::ciacore::CIA_DDRA]
+    }
+
+    fn store_pa(&mut self, _clk: u64, byte: u8, _pins: &crate::ciacore::CiaPins) {
+        *self.control = byte;
+    }
+
+    fn read_pb(&mut self, pins: &crate::ciacore::CiaPins) -> u8 {
+        let c = &pins.c_cia;
+        let byte = self.cable.as_deref_mut().map(|p| p.drive_read(false)).unwrap_or(0xff);
+        (byte & !c[crate::ciacore::CIA_DDRB]) | (c[crate::ciacore::CIA_PRB] & c[crate::ciacore::CIA_DDRB])
+    }
+
+    fn store_pb(&mut self, _clk: u64, byte: u8, _pins: &crate::ciacore::CiaPins) {
+        if let Some(p) = self.cable.as_deref_mut() {
+            p.drive_write(byte, false);
+        }
+    }
+
+    fn pulse_pc(&mut self, _rclk: u64, _pins: &crate::ciacore::CiaPins) {
+        if let Some(p) = self.cable.as_deref_mut() {
+            p.flags = p.flags.saturating_add(1);
+        }
+    }
 }
 
 /// What a bus access does once the board has seen it.
@@ -343,6 +430,13 @@ impl Speeder {
             self.tt_ram.get_or_insert_with(|| Arc::new(vec![0; TURBOTRANS_RAM_SIZE]));
         } else {
             self.tt_ram = None;
+        }
+        if kind == SpeederKind::ProSpeed1571 {
+            self.ps_cia.get_or_insert_with(|| BoardCia(Box::new(crate::ciacore::CiaCore::new("ProSpeed8520"))));
+            self.ps_ram.get_or_insert_with(|| Arc::new(vec![0; 0x2000]));
+        } else {
+            self.ps_cia = None;
+            self.ps_ram = None;
         }
     }
 
@@ -381,6 +475,151 @@ impl Speeder {
         self.pl_clock = 0;
         self.pl_40 = false;
         self.pia.reset();
+        // ProSpeed: the 8520's port A floats high, the board's ROM on (Denise `proSpeedControl
+        // = 0xff`); its clock restarts with the drive's.
+        self.ps_control = 0xff;
+        if let Some(BoardCia(cia)) = self.ps_cia.as_mut() {
+            cia.clk = 0;
+            let mut control = 0xff;
+            cia.reset(&mut ProSpeedPorts { control: &mut control, cable: None });
+            cia.irq_events.clear();
+        }
+    }
+
+    // ── ProSpeed 1571 (Denise speeder 13) ───────────────────────────────────────
+
+    /// The 8520 and the board ROM show while port A holds bit 0, 1 or 7 (Denise `cpuRead`).
+    #[inline]
+    fn ps_visible(&self) -> bool {
+        self.ps_cia.is_some() && self.ps_control & 0x83 != 0
+    }
+
+    /// The board takes the cable on its 8520's port B.
+    pub fn takes_cable_on_cia(&self) -> bool {
+        self.kind == SpeederKind::ProSpeed1571
+    }
+
+    /// What the 8520's port B drives onto the cable (inputs pulled up).
+    pub(crate) fn ps_cable_out(&self) -> u8 {
+        match &self.ps_cia {
+            Some(BoardCia(c)) => c.c_cia[crate::ciacore::CIA_PRB] | !c.c_cia[crate::ciacore::CIA_DDRB],
+            None => 0xff,
+        }
+    }
+
+    /// The C64's PC2 strobe: the 8520's FLAG, at drive clock `clk`.
+    pub(crate) fn ps_flag(&mut self, clk: u64) {
+        if let Some(BoardCia(cia)) = self.ps_cia.as_mut() {
+            cia.clk = clk;
+            cia.set_flag();
+            cia.irq_events.clear();
+        }
+    }
+
+    /// The 8520's alarms due by `clk` (its IRQ is not wired, as in Denise).
+    pub(crate) fn ps_alarms(&mut self, clk: u64, cable: &mut crate::parallel::ParallelCable) {
+        let control = &mut self.ps_control;
+        if let Some(BoardCia(cia)) = self.ps_cia.as_mut() {
+            if clk >= cia.next_alarm_clk() {
+                cia.clk = clk;
+                cia.process_alarms(&mut ProSpeedPorts { control, cable: Some(cable) }, clk);
+                cia.irq_events.clear();
+            }
+        }
+    }
+
+    /// A ProSpeed CPU read: the 8520 at `$9E20-$9E2F` and the board ROM, while visible.
+    fn ps_read(&mut self, drive_rom: &[u8; 0x8000], addr: u16, cable: Option<&mut crate::parallel::ParallelCable>, clk: u64, latch: bool) -> Option<u8> {
+        if !self.ps_visible() {
+            return None;
+        }
+        if addr & 0xfff0 == 0x9e20 {
+            let control = &mut self.ps_control;
+            let BoardCia(cia) = self.ps_cia.as_mut()?;
+            if !latch {
+                return Some(cia.peek(addr & 0x0f));
+            }
+            cia.clk = clk;
+            let v = cia.read(&mut ProSpeedPorts { control, cable }, addr & 0x0f);
+            cia.irq_events.clear();
+            return Some(v);
+        }
+        let c = self.ps_control;
+        let rom = self.rom.as_ref()?;
+        let byte = |off: usize| rom[off & (rom.len() - 1)];
+        let _ = drive_rom;
+        if c & 0x02 != 0 {
+            // The RAM at $8000-$9FFF.
+            if addr & 0xe000 == 0x8000 {
+                if let Some(r) = &self.ps_ram {
+                    return Some(r[(addr & 0x1fff) as usize]);
+                }
+            }
+            // Copy programs at $C000-$DFFF while bit 7 is clear.
+            if addr & 0xe000 == 0xc000 && c & 0x80 == 0 {
+                return Some(byte(0x8000 | (addr & 0x1fff) as usize));
+            }
+            // 35 or 40 tracks: the top page.
+            if addr & 0xf800 == 0xf800 {
+                let base = if c & 0x01 == 0 { 0x8000 + 0x3800 } else { 0x8000 + 0x7800 };
+                return Some(byte(base + (addr & 0x7ff) as usize));
+            }
+        }
+        if addr & 0x8000 != 0 {
+            let bank = if c & 0x02 != 0 { 0x8000 } else { 0 };
+            return Some(byte(bank | (addr & 0x7fff) as usize));
+        }
+        None
+    }
+
+    /// A ProSpeed CPU write: the 8520 at `$9E20-$9E2F` takes it, and the RAM the rest of
+    /// `$8000-$9FFF`, visible or not (Denise `cpuWrite`).
+    pub(crate) fn write_157x(&mut self, addr: u16, val: u8, cable: Option<&mut crate::parallel::ParallelCable>, clk: u64) -> bool {
+        if self.kind != SpeederKind::ProSpeed1571 || addr & 0xe000 != 0x8000 {
+            return false;
+        }
+        if addr & 0xfff0 != 0x9e20 {
+            if let Some(r) = self.ps_ram.as_mut() {
+                Arc::make_mut(r)[(addr & 0x1fff) as usize] = val;
+            }
+            return true;
+        }
+        let control = &mut self.ps_control;
+        if let Some(BoardCia(cia)) = self.ps_cia.as_mut() {
+            cia.clk = clk;
+            cia.store(&mut ProSpeedPorts { control, cable }, addr & 0x0f, val);
+            cia.irq_events.clear();
+        }
+        true
+    }
+
+    /// The board's RAM and 8520 for a checkpoint, with ProSpeed fitted: 8 KiB of RAM, then
+    /// the 8520 as a VICE CIA module.
+    pub fn prospeed_bytes(&mut self, clk: u64) -> Option<Vec<u8>> {
+        let control = &mut self.ps_control;
+        let BoardCia(cia) = self.ps_cia.as_mut()?;
+        let mut out = self.ps_ram.as_deref().cloned().unwrap_or_else(|| vec![0; 0x2000]);
+        cia.clk = clk;
+        let mut s = crate::vice_snapshot_stream::SnapshotT::create_in_memory();
+        cia.snapshot_write_module(&mut ProSpeedPorts { control, cable: None }, &mut s);
+        cia.irq_events.clear();
+        out.extend(s.to_bytes());
+        Some(out)
+    }
+
+    /// Put the board back from [`Self::prospeed_bytes`]; `None` leaves it as reset.
+    pub fn restore_prospeed(&mut self, bytes: Option<&[u8]>, clk: u64) -> Result<(), String> {
+        let (Some(b), Some(BoardCia(cia))) = (bytes, self.ps_cia.as_mut()) else { return Ok(()) };
+        if b.len() < 0x2000 {
+            return Err("prospeed: the checkpoint's board is too short".into());
+        }
+        self.ps_ram = Some(Arc::new(b[..0x2000].to_vec()));
+        let mut control = self.ps_control;
+        cia.clk = clk;
+        let mut s = crate::vice_snapshot_stream::SnapshotT::open_in_memory(&b[0x2000..]);
+        cia.snapshot_read_module(&mut ProSpeedPorts { control: &mut control, cable: None }, &mut s)?;
+        cia.irq_events.clear();
+        Ok(())
     }
 
     /// The Prologic boards' ROM windows (the original's D5/D7 swap undone).
@@ -491,6 +730,11 @@ impl Speeder {
         if let Some(r) = self.tt_ram.as_mut() {
             if r.iter().any(|&b| b != 0) {
                 *r = Arc::new(vec![0; TURBOTRANS_RAM_SIZE]);
+            }
+        }
+        if let Some(r) = self.ps_ram.as_mut() {
+            if r.iter().any(|&b| b != 0) {
+                *r = Arc::new(vec![0; 0x2000]);
             }
         }
     }
@@ -687,7 +931,30 @@ impl Speeder {
             },
             // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
             // The Expert ROM sits under the RAM expansion ([`Self::low_rom`]).
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 | SpeederKind::ProfDosR5R6 | SpeederKind::ProSpeed1571 => Access::Pass,
+        }
+    }
+
+    /// A 1570/1571 board's window (`latch` false: a peek). ProfDOS R5/R6: the GCR encoder at
+    /// `$6000-$7FFF` (Denise `cpuRead`, `DRIVE_MODE_157x`, speeder 8/9). ProSpeed: its 8520
+    /// and ROM banks (speeder 13).
+    #[inline]
+    pub(crate) fn read_157x(
+        &mut self,
+        drive_rom: &[u8; 0x8000],
+        addr: u16,
+        cable: Option<&mut crate::parallel::ParallelCable>,
+        clk: u64,
+        latch: bool,
+    ) -> Option<u8> {
+        match self.kind {
+            SpeederKind::ProfDosR5R6 if addr & 0xe000 == 0x6000 => Some(if latch {
+                self.encoder(drive_rom, addr, true)
+            } else {
+                self.clone().encoder(drive_rom, addr, false)
+            }),
+            SpeederKind::ProSpeed1571 => self.ps_read(drive_rom, addr, cable, clk, latch),
+            _ => None,
         }
     }
 
@@ -765,7 +1032,7 @@ impl Speeder {
             }
             // `$B800` goes to [`Self::classic_io_write`] first.
             SpeederKind::PrologicClassic => Access::Pass,
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 | SpeederKind::ProfDosR5R6 | SpeederKind::ProSpeed1571 => Access::Pass,
         }
     }
 
@@ -780,7 +1047,7 @@ impl Speeder {
             },
             SpeederKind::TurboTrans => self.tt_read(drive_rom, addr),
             SpeederKind::Prologic | SpeederKind::PrologicClassic => self.prologic_rom(drive_rom, addr),
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 => None,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus | SpeederKind::DolphinDos3 | SpeederKind::ProfDosR5R6 | SpeederKind::ProSpeed1571 => None,
         }
     }
 
@@ -814,6 +1081,7 @@ impl Speeder {
             pl_clock: self.pl_clock,
             pl_40: self.pl_40,
             pia: self.has_pia().then_some(self.pia),
+            ps_control: self.ps_cia.is_some().then_some(self.ps_control),
         }
     }
 
@@ -828,6 +1096,7 @@ impl Speeder {
         self.pl_clock = s.pl_clock;
         self.pl_40 = s.pl_40;
         self.pia = s.pia.unwrap_or_default();
+        self.ps_control = s.ps_control.unwrap_or(0xff);
         // Everything owed comes back as one segment ending at `clk`.
         if s.fast {
             self.fast_cycles = 0;

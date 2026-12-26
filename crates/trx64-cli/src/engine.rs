@@ -823,7 +823,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /parallel [unit] standard|off           user-port parallel cable
   /driveram [unit] 8000|2000,4000,…|off   drive RAM expansion, 8 KiB banks at $2000-$A000
   /driveboard [unit] profdos-r3r4|diskdemon|phantom|speeddos-expert|supercard-plus|turbotrans|
-                     prologic|prologic-classic|dolphindos-v3|none [rom]
+                     prologic|prologic-classic|dolphindos-v3|profdos-r5r6|prospeed-1571|none [rom]
                                           board in the drive; its ROM is Denise's
                                           \"Expanded\" slot (resets the drive)
   /fastloader profdos|turbotrans|prologic <rom>|none
@@ -831,6 +831,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /fastloader button                      the cartridge's button (Turbo Trans: swap RAM disks)
   /rom                                    show the KERNAL and drive ROMs in use
   /rom kernal <file|default>              your own C64 KERNAL
+  /rom basic <file|default>               your own C64 BASIC (ProSpeed 1571)
   /rom drive [unit] <file|default>        your own drive DOS (Denise's 1541 slot; a 1570/1571's own on one)
   /speeder, /fastloader and /rom power-cycle the C64. All stay set across power cycles.
 

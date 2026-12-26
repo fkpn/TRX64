@@ -111,6 +111,8 @@ pub struct Session {
 pub struct CustomRoms {
     /// An 8 KiB C64 KERNAL (SpeedDOS, Dolphin DOS, ...).
     pub kernal: Option<(String, Vec<u8>)>,
+    /// Fork, P6 — an 8 KiB C64 BASIC (the ProSpeed 1571's).
+    pub basic: Option<(String, Vec<u8>)>,
     /// A 16 or 32 KiB 1541 DOS for positions A and B.
     pub drive: [Option<(String, Vec<u8>)>; 2],
     /// Fork, P6 — a 32 KiB DOS for a 1570/1571 at positions A and B, in force while the
@@ -127,6 +129,11 @@ impl CustomRoms {
     pub fn apply(&self, machine: &mut Machine) {
         if let Some((_, k)) = &self.kernal {
             if machine.set_kernal_bytes(k).is_ok() {
+                machine.cold_reset();
+            }
+        }
+        if let Some((_, b)) = &self.basic {
+            if machine.set_basic_bytes(b).is_ok() {
                 machine.cold_reset();
             }
         }

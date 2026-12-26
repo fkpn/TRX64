@@ -1244,6 +1244,17 @@ impl Machine {
         Ok(())
     }
 
+    /// Fork, P6 — an 8 KiB BASIC ROM (the ProSpeed 1571's), in place of the model's. In force
+    /// at once for reads; the caller resets the C64 to start it.
+    pub fn set_basic_bytes(&mut self, data: &[u8]) -> Result<(), RomError> {
+        if data.len() != 0x2000 {
+            return Err(RomError::BadSize(data.len(), 0x2000));
+        }
+        self.ram[0xA000..=0xBFFF].copy_from_slice(data);
+        self.basic_rom.copy_from_slice(data);
+        Ok(())
+    }
+
     /// Fork, P6 — plug a fast-loader cartridge into the expansion port (fastloader.rs).
     /// `rom` is its 8 KiB KERNAL (a 2-byte PRG load address in front is dropped); it
     /// stands in for the machine's KERNAL until [`Self::detach_fastloader`]. A cartridge

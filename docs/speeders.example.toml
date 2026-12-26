@@ -9,11 +9,14 @@
 #   parallel   = "standard"              user-port parallel cable
 #   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
 #   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert" | "supercard-plus"
-#                | "turbotrans" | "prologic" | "prologic-classic" | "dolphindos-v3"
+#                | "turbotrans" | "prologic" | "prologic-classic" | "dolphindos-v3" | "profdos-r5r6"
+#                | "prospeed-1571"
 #   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
 #   drive      = file                    the drive DOS (Denise's 1541 slot)
 #   drive1571  = file                    the 32 KiB DOS for a 1570/1571 (Denise's 1571 slot);
-#                                        only a preset with it can be set on a 1570/1571
+#                                        a 1570/1571 takes a preset with it, or one whose
+#                                        board fits only a 1570/1571
+#   basic      = file                    the C64 BASIC (ProSpeed 1571)
 #   kernal     = file                    the C64 KERNAL...
 #   fastloader = "profdos" | "turbotrans" | "prologic"
 #                                        ...or, with this, the ROM of an expansion-port cartridge
@@ -113,6 +116,48 @@ driveram   = "4000"
 driveboard = "profdos-r3r4"
 expanded   = "ProfessionalDOS/RapiDOS Professional/RapiDOS_pro_20_drive.bin"
 kernal     = "ProfessionalDOS/RapiDOS Professional/RapiDOS_pro_20_kernal.bin"
+
+# Professional DOS R6 for the 1571 (set the drive to a 1571 first: /drivetype 1571): the R4's
+# GCR encoder on a 1571 board, the 1571's own 2 MHz, the cable on the 1571's CIA, and RAM
+# at $4000 ($4800-$5FFF in a 1571). Two ROM levels, l2 the later.
+[profdos-r6-1571]
+name       = "Professional DOS R6 1571, level 2 (user port)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "profdos-r5r6"
+expanded   = "ProfessionalDOS/ProfessionalDOS R6 1571/expanded"
+kernal     = "ProfessionalDOS/ProfessionalDOS R6 1571/kernal_l2_userport.bin"
+drive1571  = "ProfessionalDOS/ProfessionalDOS R6 1571/1571_l2.bin"
+
+[profdos-r6-1571-cart]
+name       = "Professional DOS R6 1571, level 2 (expansion-port cartridge)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "profdos-r5r6"
+expanded   = "ProfessionalDOS/ProfessionalDOS R6 1571/expanded"
+kernal     = "ProfessionalDOS/ProfessionalDOS R6 1571/kernal_l2_expansionport.bin"
+drive1571  = "ProfessionalDOS/ProfessionalDOS R6 1571/1571_l2.bin"
+fastloader = "profdos"
+
+[profdos-r6-1571-l1]
+name       = "Professional DOS R6 1571, level 1 (user port)"
+parallel   = "standard"
+driveram   = "4000"
+driveboard = "profdos-r5r6"
+expanded   = "ProfessionalDOS/ProfessionalDOS R6 1571/expanded"
+kernal     = "ProfessionalDOS/ProfessionalDOS R6 1571/Kernal_l1_userport.rom"
+drive1571  = "ProfessionalDOS/ProfessionalDOS R6 1571/1571_l1"
+
+# ── ProSpeed 1571 GTI v2.0: a 1571 board (set the drive to a 1571 first) ───────────────
+# A 64 KiB ROM (its own DOS), 8 KiB of RAM at $8000 and an 8520 at $9E20 whose port B is the
+# cable; the C64 runs its KERNAL and its BASIC.
+[prospeed-1571]
+name       = "ProSpeed 1571 GTI v2.0 (user port)"
+parallel   = "standard"
+driveboard = "prospeed-1571"
+expanded   = "Prospeed 1571/gti v 2.0/expanded.bin"
+kernal     = "Prospeed 1571/gti v 2.0/kernal_userport.bin"
+basic      = "Prospeed 1571/gti v 2.0/basic"
 
 # ── Disk Demon: Datel's R4 board, with a banked 32 KiB ROM and its own clock control ────
 

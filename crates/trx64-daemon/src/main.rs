@@ -6911,6 +6911,13 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
                     }
                     ("session/rom", json!({ "target": "kernal", "path": unquote_arg(path) }), "KERNAL ROM".to_string())
                 }
+                Some("basic") => {
+                    let path = arg.splitn(2, char::is_whitespace).nth(1).unwrap_or("").trim();
+                    if path.is_empty() {
+                        return Some(monitor_text(req, ROM_USAGE));
+                    }
+                    ("session/rom", json!({ "target": "basic", "path": unquote_arg(path) }), "BASIC ROM".to_string())
+                }
                 Some(t) if t.starts_with("drive") => {
                     let mut it = arg.splitn(2, char::is_whitespace).nth(1).unwrap_or("").trim().to_string();
                     let mut unit = t.trim_start_matches("drive").parse::<u64>().ok();
@@ -6996,6 +7003,7 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
 /// Fork, P4 — the `rom` verb's usage.
 const ROM_USAGE: &str = "rom                         the ROMs in use (the ROM directory's, or yours)\n\
 rom kernal <path|default>   an 8 KiB C64 KERNAL (SpeedDOS, Dolphin DOS, ...) — power-cycles the C64\n\
+rom basic <path|default>    an 8 KiB C64 BASIC (ProSpeed 1571) — power-cycles the C64\n\
 rom drive [unit] <path|default>   a 16/32 KiB 1541 DOS for the drive at unit (default 8) — power-cycles the C64\n\
 The choice is kept across power cycles. With a speeder, plug the cable in too: `parallel 8 standard`.";
 
@@ -8371,7 +8379,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
 
         // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
         // `board` ("profdos-r3r4", "diskdemon", "phantom", "speeddos-expert", "supercard-plus",
-        // "turbotrans", "prologic", "prologic-classic", "dolphindos-v3", "none") fits or
+        // "turbotrans", "prologic", "prologic-classic", "dolphindos-v3", "profdos-r5r6", "prospeed-1571",
+        // "none") fits or
         // removes it; `rom` is the board's own ROM file (Denise's "expanded" firmware) or "default" for the
         // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
@@ -8493,6 +8502,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     "drive": name(&s.custom_roms.drive[slot]),
                     "drive1571": name(&s.custom_roms.drive_157x[slot]),
                     "kernal": name(&s.custom_roms.kernal),
+                    "basic": name(&s.custom_roms.basic),
                     "fastloader": s.custom_roms.fastloader.as_ref()
                         .map(|(k, n, _)| json!(format!("{} ({n})", k.name()))).unwrap_or(json!("none")),
                 })
@@ -8562,23 +8572,28 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     read(&preset.drive, "drive", &[0x4000, 0x8000])?,
                     read(&preset.drive1571, "drive1571", &[0x8000])?,
                     read(&preset.expanded, "expanded", board.rom_sizes())?,
+                    read(&preset.basic, "basic", &[0x2000])?,
                 ))
             })();
-            let (kernal, drive, drive_157x, expanded) = match roms {
+            let (kernal, drive, drive_157x, expanded, basic) = match roms {
                 Ok(r) => r,
                 Err(e) => return Response::err(id, -32602, e),
             };
             let drive_board = st.session.machine.drive(pos).board();
             let fits = match drive_board {
-                trx64_core::drive::Board::B1541 => true,
-                // A 1570/1571 takes a preset made for it: one that names its DOS.
-                trx64_core::drive::Board::B1570 | trx64_core::drive::Board::B1571 => preset.drive1571.is_some(),
+                trx64_core::drive::Board::B1541 => board.fits_1541(),
+                // A 1570/1571 takes a preset made for it: one that names its DOS, or whose
+                // board fits only a 1570/1571.
+                trx64_core::drive::Board::B1570 | trx64_core::drive::Board::B1571 => {
+                    preset.drive1571.is_some() || (board != SpeederKind::None && !board.fits_1541())
+                }
                 trx64_core::drive::Board::B1581 => false,
             };
             if *preset != stock && !fits {
                 return Response::err(id, -32602, format!(
-                    "session/speeder: drive {unit} is a {}; this preset is for a 1541 (a 1570/1571 takes a preset with a drive1571 ROM)",
-                    drive_board.name()
+                    "session/speeder: drive {unit} is a {}; this preset is for a {} (a 1570/1571 takes a preset with a drive1571 ROM)",
+                    drive_board.name(),
+                    if drive_board == trx64_core::drive::Board::B1541 { "1570/1571" } else { "1541" }
                 ));
             }
             if cart.is_some() && st.session.machine.cartridge.is_some() {
@@ -8597,6 +8612,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             st.session.speeder_roms[slot] = expanded;
             st.session.custom_roms.drive[slot] = drive;
             st.session.custom_roms.drive_157x[slot] = drive_157x;
+            st.session.custom_roms.basic = basic;
             match cart {
                 Some(k) => {
                     let (n, b) = kernal.expect("checked: a cartridge preset names its ROM");
@@ -8702,6 +8718,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 let name = |o: &Option<(String, Vec<u8>)>| o.as_ref().map(|(n, _)| json!(n)).unwrap_or(json!("default"));
                 json!({
                     "kernal": name(&r.kernal),
+                    "basic": name(&r.basic),
                     "drive8": name(&r.drive[0]),
                     "driveB": name(&r.drive[1]),
                     "drive8_1571": name(&r.drive_157x[0]),
@@ -8728,6 +8745,14 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                         }
                     }
                     st.session.custom_roms.kernal = image;
+                }
+                "basic" => {
+                    if let Some((_, b)) = &image {
+                        if b.len() != 0x2000 {
+                            return Response::err(id, -32602, format!("session/rom: a BASIC is 8192 bytes, this file is {}", b.len()));
+                        }
+                    }
+                    st.session.custom_roms.basic = image;
                 }
                 "drive" => {
                     let unit = match unit_param(&req.params) {
@@ -8757,7 +8782,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                         st.session.custom_roms.drive[i] = image;
                     }
                 }
-                other => return Response::err(id, -32602, format!("session/rom: unknown target '{other}' (kernal | drive)")),
+                other => return Response::err(id, -32602, format!("session/rom: unknown target '{other}' (kernal | basic | drive)")),
             }
             st.session.speeder_preset = [None, None];
             // The machine boots on the new set: the power-cycle composition (see
@@ -20610,6 +20635,8 @@ expanded = "pd/expanded.rom"
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("dd.bin"), vec![0u8; 0x8000]).unwrap();
         std::fs::write(dir.join("dd71.bin"), vec![0xa5u8; 0x8000]).unwrap();
+        std::fs::write(dir.join("ps.bin"), vec![0u8; 0x10000]).unwrap();
+        std::fs::write(dir.join("basic.bin"), vec![0x5au8; 0x2000]).unwrap();
         std::fs::write(dir.join("speeders.toml"), r#"
 [dd3]
 parallel = "standard"
@@ -20621,8 +20648,16 @@ drive1571 = "dd71.bin"
 [for-1541]
 driveboard = "dolphindos-v3"
 drive = "dd.bin"
+
+[ps]
+parallel = "standard"
+driveboard = "prospeed-1571"
+expanded = "ps.bin"
+basic = "basic.bin"
 "#).unwrap();
         st.lock().unwrap().session.rom_dirs = vec![dir.clone()];
+        let e = call_err(&st, "session/speeder", json!({ "unit": 8, "preset": "ps" }));
+        assert!(e.message.contains("1570/1571"), "a 1541 takes no ProSpeed preset: {}", e.message);
         call(&st, "session/drive_power", json!({ "unit": 8, "on": false }));
         call(&st, "session/drive_type", json!({ "unit": 8, "type": "1571" }));
         call(&st, "session/drive_power", json!({ "unit": 8, "on": true }));
@@ -20632,6 +20667,12 @@ drive = "dd.bin"
         let r = call(&st, "session/speeder", json!({ "unit": 8, "preset": "dd3" }));
         assert_eq!((r["driveboard"].as_str(), r["drive1571"].as_str()), (Some("dolphindos-v3"), Some("dd71.bin")), "{r}");
         assert_eq!(r["driveram"], "6000");
+        // A board that fits only a 1571 needs no drive1571 DOS; the C64 takes its BASIC.
+        let r = call(&st, "session/speeder", json!({ "unit": 8, "preset": "ps" }));
+        assert_eq!((r["driveboard"].as_str(), r["basic"].as_str()), (Some("prospeed-1571"), Some("basic.bin")), "{r}");
+        assert_eq!(st.lock().unwrap().session.machine.basic_rom[0x123], 0x5a, "the C64 runs it");
+        let r = call(&st, "session/speeder", json!({ "unit": 8, "preset": "dd3" }));
+        assert_eq!(r["basic"], "default", "a preset without one: the stock BASIC");
         assert_eq!(st.lock().unwrap().session.machine.drive8.board_1571().unwrap().rom()[0x1234], 0xa5, "the drive runs it");
 
         // A 16 KiB file is a 1541 DOS: a 1571 refuses it, and takes 32 KiB as its own.

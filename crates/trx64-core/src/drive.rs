@@ -1926,26 +1926,30 @@ impl Drive1541 {
     /// Where the cable ends in this drive — VIA1 port A, or a Prologic Classic's PIA port
     /// B — and what that end drives now.
     fn sync_parallel_end(&mut self) {
-        self.parallel.pia = self.speeder.has_pia();
+        // A board PIA (Prologic Classic, DolphinDOS 3) or the ProSpeed's 8520 takes the cable.
+        self.parallel.pia = self.speeder.has_pia() || self.speeder.takes_cable_on_cia();
         // DolphinDOS 3's 1541 ROM in a 1571, as Denise runs it: VIA1 PA5/PA2 count only as
         // outputs, and a single-sided image stays on side 0 (`Rotation::denise_port_a`).
         let denise_port_a = self.speeder.kind == crate::drive_speeder::SpeederKind::DolphinDos3;
         if let Some(b) = self.board_1571.as_mut() {
             b.rotation.denise_port_a = denise_port_a;
         }
-        self.parallel.drive_value = if self.parallel.pia {
+        self.parallel.drive_value = if self.speeder.takes_cable_on_cia() {
+            self.speeder.ps_cable_out()
+        } else if self.parallel.pia {
             self.speeder.pia_cable_out()
+        } else if let Some(b) = &self.board_1571 {
+            b.cia_pb_out()
         } else {
             (self.via1.via[viacore::VIA_PRA] | !self.via1.via[viacore::VIA_DDRA]) & 0xff
         };
     }
 
-    /// The cable as this drive's end takes part in it: a 1541 with a cable that is
-    /// powered and not held. A 1570/1571/1581 board has no cable hook yet.
+    /// The cable as this drive's end takes part in it: a 1541 or a 1570/1571 with a cable
+    /// that is powered and not held. A 1581 has no cable hook.
     #[inline]
     pub(crate) fn parallel_active(&self) -> bool {
         self.parallel.connected()
-            && (self.board_1571.is_none() || self.parallel.pia)
             && self.board_1581.is_none()
             && self.powered
             && !self.reset_held
@@ -1958,9 +1962,20 @@ impl Drive1541 {
         if !self.parallel_active() || self.stopped {
             return;
         }
+        if self.speeder.takes_cable_on_cia() {
+            // ProSpeed 1571: the strobe is its 8520's FLAG.
+            let clk = self.board_clk();
+            self.speeder.ps_flag(clk);
+            return;
+        }
         if self.parallel.pia {
             // Prologic Classic, DolphinDOS 3: the strobe is the board PIA's CB1 / CA1.
             self.speeder.pia_strobe(&mut self.parallel);
+            return;
+        }
+        if let Some(b) = self.board_1571.as_mut() {
+            // A 1570/1571: the strobe is its CIA's FLAG.
+            b.parallel_flag();
             return;
         }
         let clk = self.drive_clk;
@@ -2016,10 +2031,11 @@ impl Drive1541 {
         }
         if let Some(b) = self.board_1571.as_mut() {
             // Spec 924 — the 1570/1571, whose slice is scaled by its own `clock_frequency`.
-            // A DolphinDOS 3 board's PIA and the cable go along.
+            // The speeder board and the cable go along.
             let dnr = (self.unit - 8) as usize;
-            let pia = self.speeder.has_pia().then_some((&mut self.speeder, &mut self.parallel));
-            b.run_cycles(n, self.sync_factor, dnr, self.iec_drv_port, self.iec_cpu_bus, &self.iec_drv_bus, pia);
+            let along = self.speeder.fitted() || self.parallel.connected();
+            let board = along.then_some((&mut self.speeder, &mut self.parallel));
+            b.run_cycles(n, self.sync_factor, dnr, self.iec_drv_port, self.iec_cpu_bus, &self.iec_drv_bus, board);
             self.drive_clk = b.drive_clk;
             return;
         }
@@ -2374,7 +2390,7 @@ impl Drive1541 {
     /// running DOS's memory map resets it ([`Self::power_on_reset`]).
     pub fn set_speeder(&mut self, kind: crate::drive_speeder::SpeederKind) -> Result<(), String> {
         let fits = match self.board() {
-            Board::B1541 => true,
+            Board::B1541 => kind.fits_1541(),
             Board::B1570 | Board::B1571 => kind.fits_1571(),
             _ => kind == crate::drive_speeder::SpeederKind::None,
         };
@@ -2419,6 +2435,24 @@ impl Drive1541 {
     /// Put the Turbo Trans RAM back from [`Self::turbotrans_bytes`]; `None` clears it.
     pub fn restore_turbotrans_bytes(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
         self.speeder.restore_tt_ram(bytes)
+    }
+
+    /// The drive clock a 1570/1571 board's chips run on (the 1541's otherwise).
+    fn board_clk(&self) -> u64 {
+        self.board_1571.as_ref().map(|b| b.core.clk).unwrap_or(self.core.clk)
+    }
+
+    /// The ProSpeed 1571 board's RAM and 8520 for a checkpoint, with that board fitted.
+    pub fn prospeed_bytes(&self) -> Option<Vec<u8>> {
+        self.speeder.clone().prospeed_bytes(self.board_clk())
+    }
+
+    /// Put the ProSpeed board back from [`Self::prospeed_bytes`]; `None` leaves it as reset.
+    pub fn restore_prospeed_bytes(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        let clk = self.board_clk();
+        self.speeder.restore_prospeed(bytes, clk)?;
+        self.sync_parallel_end();
+        Ok(())
     }
 
     /// Pull the drive CPU's NMI line for a moment (the Turbo Trans cartridge's button):
@@ -2868,6 +2902,10 @@ impl Drive1541 {
             return b.peek(addr);
         }
         if let Some(b) = &self.board_1571 {
+            let rom: &[u8; 0x8000] = b.rom().try_into().expect("a 32 KiB ROM");
+            if let Some(v) = self.speeder.clone().read_157x(rom, addr, None, 0, false) {
+                return v;
+            }
             return b.peek(addr);
         }
         if let Some(p) = self.phantom.as_deref().filter(|p| p.enabled()) {
