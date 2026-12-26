@@ -54,6 +54,29 @@
 //! the open-bus gap of both drives; the 8 KiB of RAM it spools a track into is the drive
 //! RAM expansion at `$6000` (`driveram 6000`). The C64 copier software drives it.
 //!
+//! # Turbo Trans (Denise `speeder == 12`, `turbotrans.cpp`)
+//!
+//! A 512 KiB RAM disk in the drive, with a 32 KiB DOS ROM; the C64 half is the `turbotrans`
+//! fast-loader cartridge (fastloader.rs). Two switches, set by a write to a control window
+//! (the written byte does not matter, and the write goes nowhere else):
+//!
+//! | write to        | does                                                               |
+//! |-----------------|--------------------------------------------------------------------|
+//! | `$1000-$17FF`   | board ROM on                                                       |
+//! | `$0800-$0FFF`   | board ROM off: the drive ROM's DOS shows at `$8000-$FFFF`          |
+//! | `$2800-$2FFF`   | RAM window on                                                      |
+//! | `$3000-$37FF`   | RAM window off                                                     |
+//! | `$4800-$4FFF`   | page 0                                                             |
+//! | `$5000-$57FF`   | next page (256 pages of 1 KiB, wrapping)                           |
+//!
+//! With the RAM window on, `$6800-$6FFF` is the page in the RAM's first 256 KiB and
+//! `$7000-$77FF` the page in its second (1 KiB each, mirrored). With the board ROM on,
+//! `$C000`, `$A000`, `$8000` and `$E000` read the ROM's four 8 KiB slices in that order; an
+//! 8 KiB drive RAM bank at `$A000` (`driveram a000`) covers the `$A000` slice and takes
+//! writes only while the board ROM is on. With the board ROM off, `$A000-$BFFF` is the
+//! drive ROM even over that bank. The board powers on with its ROM on, the RAM window off,
+//! page 0 and the RAM cleared.
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -69,6 +92,9 @@
 //!   read circuit keeps its state, as Denise's `setCycleSpeed` does).
 
 use std::sync::Arc;
+
+/// The Turbo Trans RAM disk: 512 KiB, two halves of 256 pages of 1 KiB.
+pub const TURBOTRANS_RAM_SIZE: usize = 0x80000;
 
 /// Size of a Professional DOS board ROM. A 32 KiB image (RapiDOS Professional, Disk Demon)
 /// is taken too: the R3/R4 board reads its first 16 KiB (the ROM is masked to its size).
@@ -100,6 +126,10 @@ pub enum SpeederKind {
     /// `$1000-$17FF`, in a 1541 or a 1570/1571; its RAM is the expansion at `$6000`.
     #[serde(rename = "supercard-plus")]
     SuperCardPlus,
+    /// Turbo Trans (Denise speeder 12): 512 KiB of paged RAM and a 32 KiB DOS ROM, with the
+    /// `turbotrans` expansion-port cartridge on the C64.
+    #[serde(rename = "turbotrans")]
+    TurboTrans,
 }
 
 impl SpeederKind {
@@ -111,6 +141,7 @@ impl SpeederKind {
             SpeederKind::Phantom => "phantom",
             SpeederKind::SpeedDosExpert => "speeddos-expert",
             SpeederKind::SuperCardPlus => "supercard-plus",
+            SpeederKind::TurboTrans => "turbotrans",
         }
     }
 
@@ -126,6 +157,7 @@ impl SpeederKind {
             "supercard-plus" | "supercard+" | "supercardplus" | "super-card-plus" | "super-card+" | "supercard" | "sc+" => {
                 Some(SpeederKind::SuperCardPlus)
             }
+            "turbotrans" | "turbo-trans" | "tt" => Some(SpeederKind::TurboTrans),
             _ => None,
         }
     }
@@ -139,11 +171,12 @@ impl SpeederKind {
             SpeederKind::Phantom => &[crate::phantom::PHANTOM_ROM_SIZE],
             SpeederKind::SpeedDosExpert => &[0x1000, 0x2000, 0x4000, 0x8000],
             SpeederKind::SuperCardPlus => &[0x800, 0x1000, 0x2000],
+            SpeederKind::TurboTrans => &[0x8000],
         }
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | turbotrans | none";
 
     /// The drives a board fits: every board a 1541; the SuperCard+ a 1570/1571 too.
     pub fn fits_1571(self) -> bool {
@@ -165,6 +198,16 @@ pub struct SpeederState {
     /// Disk Demon: the fallback ROM bank is selected (Denise `profDosFallback`).
     #[serde(default)]
     pub fallback: bool,
+    /// Turbo Trans: bit 0 board ROM on, bit 1 RAM window on (Denise `turboTransVisible`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tt_visible: u8,
+    /// Turbo Trans: the RAM page in the windows (Denise `turboTransPage`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tt_page: u8,
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 /// The board in a checkpoint: which one, and its registers. Its ROM is not in a checkpoint
@@ -198,6 +241,13 @@ pub struct Speeder {
     half: bool,
     /// Disk Demon: the fallback ROM bank (Denise `profDosFallback`).
     fallback: bool,
+    /// Turbo Trans: bit 0 board ROM on, bit 1 RAM window on.
+    tt_visible: u8,
+    /// Turbo Trans: the RAM page in the windows.
+    tt_page: u8,
+    /// Turbo Trans: the 512 KiB RAM disk, while that board is fitted. Shared until written,
+    /// so a cloned machine does not copy it.
+    tt_ram: Option<Arc<Vec<u8>>>,
 }
 
 /// What a bus access does once the board has seen it.
@@ -226,6 +276,11 @@ impl Speeder {
             self.rom = None;
         }
         self.kind = kind;
+        if kind == SpeederKind::TurboTrans {
+            self.tt_ram.get_or_insert_with(|| Arc::new(vec![0; TURBOTRANS_RAM_SIZE]));
+        } else {
+            self.tt_ram = None;
+        }
     }
 
     /// The board ROM, or `None` to fall back to the drive ROM. Refused when the size does not
@@ -257,6 +312,119 @@ impl Speeder {
         self.fast_cycles = 0;
         self.half = false;
         self.fallback = false;
+        // Board ROM on, RAM window off, page 0 (only a Turbo Trans has the switches).
+        self.tt_visible = (self.kind == SpeederKind::TurboTrans) as u8;
+        self.tt_page = 0;
+    }
+
+    /// Power-on: the Turbo Trans RAM disk comes up cleared (Denise `Drive::power`).
+    pub fn clear_ram(&mut self) {
+        if let Some(r) = self.tt_ram.as_mut() {
+            if r.iter().any(|&b| b != 0) {
+                *r = Arc::new(vec![0; TURBOTRANS_RAM_SIZE]);
+            }
+        }
+    }
+
+    /// The Turbo Trans RAM byte a window address `$6800-$77FF` shows, or `None` outside the
+    /// windows or with the RAM window off.
+    #[inline]
+    fn tt_ram_index(&self, addr: u16) -> Option<usize> {
+        if self.tt_visible & 2 == 0 {
+            return None;
+        }
+        let half = match addr & 0xf800 {
+            0x6800 => 0,
+            0x7000 => 0x40000,
+            _ => return None,
+        };
+        Some(half | (self.tt_page as usize) << 10 | (addr & 0x3ff) as usize)
+    }
+
+    /// A Turbo Trans read: the RAM windows, the board ROM's slices, the drive ROM at `$A000`
+    /// with the board ROM off. `None`: the stock map (and the RAM expansion) decide.
+    #[inline]
+    fn tt_read(&self, drive_rom: &[u8; 0x8000], addr: u16) -> Option<u8> {
+        if let Some(i) = self.tt_ram_index(addr) {
+            return self.tt_ram.as_ref().map(|r| r[i]);
+        }
+        if self.tt_visible & 1 == 0 {
+            // Denise: "disable RAM by software, avoid expand mem usage".
+            return (addr & 0xe000 == 0xa000).then(|| drive_rom[(addr & 0x7fff) as usize]);
+        }
+        let rom = self.rom.as_ref()?;
+        let slice = match addr & 0xe000 {
+            0xc000 => 0,
+            0x8000 => 0x4000,
+            0xe000 => 0x6000,
+            // `$A000` sits under the RAM expansion ([`Self::low_rom`]).
+            _ => return None,
+        };
+        Some(rom[(slice | (addr & 0x1fff) as usize) & (rom.len() - 1)])
+    }
+
+    /// Denise `turboTransWriteControl`. `Taken`: the write goes nowhere else.
+    #[inline]
+    fn tt_write(&mut self, addr: u16, val: u8) -> Access {
+        match addr & 0xf800 {
+            0x1000 => self.tt_visible |= 1,
+            0x0800 => self.tt_visible &= !1,
+            0x2800 => self.tt_visible |= 2,
+            0x3000 => self.tt_visible &= !2,
+            0x4800 => self.tt_page = 0,
+            0x5000 => self.tt_page = self.tt_page.wrapping_add(1),
+            _ => {
+                if let Some(i) = self.tt_ram_index(addr) {
+                    if let Some(r) = self.tt_ram.as_mut() {
+                        Arc::make_mut(r)[i] = val;
+                    }
+                    return Access::Taken;
+                }
+                // A bank at `$A000` takes writes only while the board ROM is on.
+                if addr & 0xe000 == 0xa000 && self.tt_visible & 1 == 0 {
+                    return Access::Taken;
+                }
+                return Access::Pass;
+            }
+        }
+        Access::Taken
+    }
+
+    /// The Turbo Trans RAM for a checkpoint: every 1 KiB page that is not all zero, as its
+    /// page number (u16, little-endian) and its bytes. `None` without that board.
+    pub fn tt_ram_bytes(&self) -> Option<Vec<u8>> {
+        let r = self.tt_ram.as_ref()?;
+        let mut out = Vec::new();
+        for (n, page) in r.chunks(0x400).enumerate() {
+            if page.iter().any(|&b| b != 0) {
+                out.extend_from_slice(&(n as u16).to_le_bytes());
+                out.extend_from_slice(page);
+            }
+        }
+        Some(out)
+    }
+
+    /// Put the Turbo Trans RAM back from [`Self::tt_ram_bytes`]; `None` clears it. Nothing
+    /// happens without that board.
+    pub fn restore_tt_ram(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        let Some(r) = self.tt_ram.as_mut() else {
+            return Ok(());
+        };
+        let mut ram = vec![0u8; TURBOTRANS_RAM_SIZE];
+        if let Some(b) = bytes {
+            if b.len() % 0x402 != 0 {
+                return Err(format!("Turbo Trans RAM: {} bytes is not a run of pages", b.len()));
+            }
+            for rec in b.chunks(0x402) {
+                let n = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+                if n >= TURBOTRANS_RAM_SIZE / 0x400 {
+                    return Err(format!("Turbo Trans RAM: page {n} is past the 512 KiB"));
+                }
+                ram[n * 0x400..(n + 1) * 0x400].copy_from_slice(&rec[2..]);
+            }
+        }
+        *r = Arc::new(ram);
+        Ok(())
     }
 
     pub fn is_fast(&self) -> bool {
@@ -340,6 +508,10 @@ impl Speeder {
                 0xe000 => Access::Value(self.top_byte(drive_rom, addr)),
                 _ => Access::Pass,
             },
+            SpeederKind::TurboTrans => match self.tt_read(drive_rom, addr) {
+                Some(v) => Access::Value(v),
+                None => Access::Pass,
+            },
             // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
             // The Expert ROM sits under the RAM expansion ([`Self::low_rom`]).
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
@@ -358,6 +530,10 @@ impl Speeder {
                 Some(r.get((addr & 0x3fff) as usize).copied().unwrap_or(0xff))
             }
             SpeederKind::SuperCardPlus => supercard_byte(self.rom.as_deref().map(|r| &r[..]), addr),
+            SpeederKind::TurboTrans if addr & 0xe000 == 0xa000 && self.tt_visible & 1 != 0 => {
+                let r = self.rom.as_ref()?;
+                Some(r[(0x2000 | (addr & 0x1fff) as usize) & (r.len() - 1)])
+            }
             _ => None,
         }
     }
@@ -367,9 +543,9 @@ impl Speeder {
         self.rom.clone()
     }
 
-    /// A write at `addr` (Denise `cpuWrite`, `speeder == 7`).
+    /// A write of `val` at `addr` (Denise `cpuWrite`, the `speeder` branches).
     #[inline]
-    pub fn write(&mut self, addr: u16, clk: u64, speed_changed: &mut bool) -> Access {
+    pub fn write(&mut self, addr: u16, val: u8, clk: u64, speed_changed: &mut bool) -> Access {
         match self.kind {
             SpeederKind::None => Access::Pass,
             SpeederKind::ProfDosR3R4 => {
@@ -401,6 +577,7 @@ impl Speeder {
                 }
                 Access::Pass
             }
+            SpeederKind::TurboTrans => self.tt_write(addr, val),
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
         }
     }
@@ -414,6 +591,7 @@ impl Speeder {
                 0xe000 => Some(self.top_byte(drive_rom, addr)),
                 _ => None,
             },
+            SpeederKind::TurboTrans => self.tt_read(drive_rom, addr),
             SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => None,
         }
     }
@@ -443,6 +621,8 @@ impl Speeder {
             open_fast: self.fast_cycles + if self.fast { clk.saturating_sub(self.seg_start) } else { 0 },
             half: self.half,
             fallback: self.fallback,
+            tt_visible: self.tt_visible,
+            tt_page: self.tt_page,
         }
     }
 
@@ -452,6 +632,8 @@ impl Speeder {
         self.fast = s.fast;
         self.half = s.half;
         self.fallback = s.fallback;
+        self.tt_visible = s.tt_visible;
+        self.tt_page = s.tt_page;
         // Everything owed comes back as one segment ending at `clk`.
         if s.fast {
             self.fast_cycles = 0;
@@ -480,11 +662,11 @@ mod tests {
         // Power-on: the fast bank, 1 MHz.
         assert_eq!(top(&mut s, &mut ch), 0x21);
         // $6806 (A1 and A2 set): the fast bank at 2 MHz — the R4 board would read 1 MHz.
-        assert!(matches!(s.write(0x6806, 10, &mut ch), Access::Pass));
+        assert!(matches!(s.write(0x6806, 0, 10, &mut ch), Access::Pass));
         assert!(s.is_fast() && ch);
         assert_eq!(top(&mut s, &mut ch), 0x21);
         // $6800: the fallback bank at 1 MHz; the encoder window moves with it.
-        s.write(0x6800, 20, &mut ch);
+        s.write(0x6800, 0, 20, &mut ch);
         assert!(!s.is_fast());
         assert_eq!(top(&mut s, &mut ch), 0x61);
         assert!(matches!(s.read(&d, 0x6123, 30, &mut ch), Access::Value(0x41)));
@@ -495,7 +677,7 @@ mod tests {
         r.restore_state(&st, 40);
         assert_eq!(r.state(40), st);
         // No automatic mode: an ordinary access leaves the clock alone.
-        s.write(0x6804, 50, &mut ch);
+        s.write(0x6804, 0, 50, &mut ch);
         assert!(s.is_fast());
         s.read(&d, 0xc000, 60, &mut ch);
         assert!(s.is_fast());
@@ -534,7 +716,7 @@ mod tests {
         let (mut s, d) = profdos();
         let mut ch = false;
         // $6800: A1, A2 clear → automatic; A14 set → 1 MHz now. Taken.
-        assert!(matches!(s.write(0x6800, 10, &mut ch), Access::Taken));
+        assert!(matches!(s.write(0x6800, 0, 10, &mut ch), Access::Taken));
         assert!(s.auto_speed && !s.fast);
         // A RAM access (A14 clear) at clk 20 → 2 MHz from there.
         s.read(&d, 0x0300, 20, &mut ch);
@@ -548,24 +730,24 @@ mod tests {
         assert_eq!(s.take_credit(43), 2);
         assert_eq!(s.take_credit(43), 0);
         // $6802: A1 → forced 1 MHz, automatic off.
-        s.write(0x6802, 50, &mut ch);
+        s.write(0x6802, 0, 50, &mut ch);
         assert!(!s.auto_speed && !s.fast);
         // $6804: A2 → forced 2 MHz.
-        s.write(0x6804, 60, &mut ch);
+        s.write(0x6804, 0, 60, &mut ch);
         assert!(s.fast);
         s.read(&d, 0xc000, 70, &mut ch); // automatic off: no change
         assert!(s.fast);
         // Fast 43-50 (still on from the VIA access) and 60-70: 17 cycles → 8, half carried.
         assert_eq!(s.take_credit(70), 8);
         // A write elsewhere passes.
-        assert!(matches!(s.write(0x0300, 71, &mut ch), Access::Pass));
+        assert!(matches!(s.write(0x0300, 0, 71, &mut ch), Access::Pass));
     }
 
     #[test]
     fn state_round_trips_with_the_open_segment() {
         let (mut s, d) = profdos();
         let mut ch = false;
-        s.write(0x6800, 0, &mut ch);
+        s.write(0x6800, 0, 0, &mut ch);
         s.read(&d, 0x0300, 100, &mut ch);
         let st = s.state(107);
         assert_eq!(st.open_fast, 7);
@@ -584,11 +766,11 @@ mod tests {
         assert_eq!(SpeederKind::parse("expert"), Some(SpeederKind::SpeedDosExpert));
         assert_eq!(SpeederKind::parse("SuperCard+"), Some(SpeederKind::SuperCardPlus));
         assert_eq!(SpeederKind::parse("super card plus"), Some(SpeederKind::SuperCardPlus));
+        assert_eq!(SpeederKind::parse("Turbo Trans"), Some(SpeederKind::TurboTrans));
         assert_eq!(SpeederKind::parse("warp9"), None);
     }
 }
 
-/// "16384 or 32768".
 /// The SuperCard+ ROM's byte at `addr` in its `$1000-$17FF` window (`addr & $7FF`), or
 /// `None` outside it or without a ROM.
 #[inline]
@@ -599,6 +781,7 @@ pub fn supercard_byte(rom: Option<&[u8]>, addr: u16) -> Option<u8> {
     rom.map(|r| r[(addr & 0x7ff) as usize & (r.len() - 1)])
 }
 
+/// "16384 or 32768".
 pub fn sizes_text(sizes: &[usize]) -> String {
     sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" or ")
 }

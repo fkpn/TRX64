@@ -6866,12 +6866,16 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/speeder", p, format!("DRIVE {unit} SPEEDER"))
         }
-        // Fork, P6 — `fastloader [profdos|none] [<cartridge ROM>]`.
+        // Fork, P6 — `fastloader [profdos|turbotrans|none] [<cartridge ROM>]`, `fastloader button`.
         "fastloader" | "fastload" => {
             let mut toks = arg.split_whitespace();
             let mut p = json!({});
             if let Some(kind) = toks.next() {
-                p["kind"] = json!(kind.to_ascii_lowercase());
+                if kind.eq_ignore_ascii_case("button") {
+                    p["button"] = json!(true);
+                } else {
+                    p["kind"] = json!(kind.to_ascii_lowercase());
+                }
                 let rest: Vec<&str> = toks.collect();
                 if !rest.is_empty() {
                     p["rom"] = json!(unquote_arg(&rest.join(" ")));
@@ -8351,7 +8355,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
 
         // Fork, P6 — the board in the drive at `unit` (drive_speeder.rs, ported from Denise).
         // `board` ("profdos-r3r4", "diskdemon", "phantom", "speeddos-expert", "supercard-plus",
-        // "none") fits or
+        // "turbotrans", "none") fits or
         // removes it; `rom` is the board's own ROM file (Denise's "expanded" firmware) or "default" for the
         // drive ROM's DOS. A change resets a powered drive so its DOS boots on the board.
         // Without either: a report. Board and ROM are kept across power cycles.
@@ -8591,9 +8595,11 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         }
 
         // Fork, P6 — a fast-loader cartridge in the expansion port (fastloader.rs, from
-        // Denise): `kind` "profdos" with `rom` its 8 KiB ROM file (it stands in for the
-        // KERNAL), or "none" to pull it. Session configuration like `session/rom`; setting it
-        // power-cycles the machine. Without `kind`: a report.
+        // Denise): `kind` "profdos" or "turbotrans" with `rom` its 8 KiB ROM file (it stands
+        // in for the KERNAL), or "none" to pull it. Session configuration like `session/rom`;
+        // setting it power-cycles the machine. `button: true` presses the cartridge's button
+        // instead (Turbo Trans: drive 8's NMI, which swaps its RAM disks). Without `kind`: a
+        // report.
         "session/fastloader" => {
             use trx64_core::fastloader::FastloaderKind;
             let mut st = state.lock().unwrap();
@@ -8605,6 +8611,12 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     "inPort": st.session.machine.fastloader.is_some(),
                 })
             };
+            if req.params.get("button").and_then(|v| v.as_bool()) == Some(true) {
+                return match st.session.machine.fastloader_button() {
+                    Ok(()) => Response::ok(id, report(&st)),
+                    Err(e) => Response::err(id, -32602, format!("session/fastloader: {e}")),
+                };
+            }
             let Some(kind) = req.params.get("kind").and_then(|v| v.as_str()).map(str::to_ascii_lowercase) else {
                 return Response::ok(id, report(&st));
             };
@@ -8612,7 +8624,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 st.session.custom_roms.fastloader = None;
             } else {
                 let Some(k) = FastloaderKind::parse(&kind) else {
-                    return Response::err(id, -32602, format!("session/fastloader: unknown cartridge '{kind}' (profdos | none)"));
+                    return Response::err(id, -32602, format!("session/fastloader: unknown cartridge '{kind}' ({})", FastloaderKind::NAMES));
                 };
                 let rom = match req.params.get("rom").and_then(|v| v.as_str()).map(str::trim).filter(|r| !r.is_empty()) {
                     Some(p) => match std::fs::read(p) {

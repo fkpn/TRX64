@@ -1281,6 +1281,22 @@ impl Machine {
         }
     }
 
+    /// Fork, P6 — press the fast-loader cartridge's button. A Turbo Trans pulls drive 8's NMI
+    /// (Denise `Fastloader::customButton`): its DOS swaps the RAM disks. Refused without a
+    /// cartridge that has one.
+    pub fn fastloader_button(&mut self) -> Result<(), String> {
+        match self.fastloader.as_ref().map(|f| f.kind) {
+            Some(crate::fastloader::FastloaderKind::TurboTrans) => {
+                let clk = self.c64_core.clk;
+                self.catch_up_drives(clk);
+                self.drive8.pulse_nmi();
+                Ok(())
+            }
+            Some(k) => Err(format!("the {} cartridge has no button", k.name())),
+            None => Err("no fast-loader cartridge in the expansion port".into()),
+        }
+    }
+
     /// Load 8 KiB BASIC ROM into $A000-$BFFF (flat RAM) AND `basic_rom`.
     pub fn load_basic(&mut self, path: &Path) -> Result<(), RomError> {
         let data = std::fs::read(path)?;

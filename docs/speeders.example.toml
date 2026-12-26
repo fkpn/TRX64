@@ -9,10 +9,11 @@
 #   parallel   = "standard"              user-port parallel cable
 #   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
 #   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert" | "supercard-plus"
+#                | "turbotrans"
 #   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
 #   drive      = file                    the drive DOS (Denise's 1541 slot)
 #   kernal     = file                    the C64 KERNAL...
-#   fastloader = "profdos"               ...or, with this, the ROM of an expansion-port cartridge
+#   fastloader = "profdos" | "turbotrans" ...or, with this, the ROM of an expansion-port cartridge
 #
 # Naming: <family>[-<version>][-cart], lowercase. "-cart" marks the expansion-port version of
 # a product that also came for the user port.
@@ -144,6 +145,19 @@ driveram   = "6000"
 driveboard = "supercard-plus"
 expanded   = "SuperCardPlus/supercard.rom"
 
+# Turbo Trans: a 512 KiB RAM disk in the drive, with its own 32 KiB DOS, and the cable on the
+# cartridge in the expansion port. Its DOS keeps a track buffer in 8 KiB of RAM at $A000; without
+# it the drive cannot read. The cartridge's button (/fastloader button) swaps the two RAM disks.
+# The board ROM switches off by software to show the drive ROM's stock DOS.
+[turbotrans]
+name       = "Turbo Trans 3.4, 512 KiB RAM disk (expansion-port cartridge)"
+parallel   = "standard"
+driveram   = "a000"
+driveboard = "turbotrans"
+expanded   = "TurboTrans/expanded_v34.rom"
+kernal     = "TurboTrans/kernal_expansionsport.rom"
+fastloader = "turbotrans"
+
 # Not built yet: the board below.
 # [profdos-v1]
 # name       = "Professional DOS v1"
@@ -160,5 +174,4 @@ expanded   = "SuperCardPlus/supercard.rom"
 # [prologic-classic-cart]  the same with fastloader = "prologic"
 
 # ── Expansion-port-only and others ──────────────────────────────────────────────────────
-# [turbotrans]   driveboard = "turbotrans", expanded = TurboTrans/expanded_v34.rom, fastloader = "turbotrans"
 # [stardos]      fastloader = "stardos"

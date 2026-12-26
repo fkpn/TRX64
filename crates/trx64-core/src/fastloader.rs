@@ -20,6 +20,15 @@
 //!   jumper): EXROM and GAME stay high, so it maps nothing else. TRX64 swaps the
 //!   machine's KERNAL for it while the cartridge is plugged in and puts the old one back
 //!   when it comes out.
+//!
+//! # Turbo Trans (Denise `CartridgeIdTurboTrans`)
+//!
+//! The C64 half of the Turbo Trans 512 KiB RAM disk (the drive half is the `turbotrans`
+//! board, drive_speeder.rs). The same VIA at IO2 and the same KERNAL swap, but the cable is
+//! on its port A: CA2 going low strobes the drive VIA1's CB1, and the drive's `$1801`
+//! handshake is a CA1 falling edge on the cartridge VIA. Its button pulls drive 8's NMI
+//! ([`crate::Machine::fastloader_button`]), which the Turbo Trans DOS takes as "swap the
+//! RAM disks".
 
 use crate::viacore::{self, ViaBackend, ViaContext, VIA_DDRA, VIA_DDRB, VIA_PRA, VIA_PRB};
 
@@ -29,51 +38,85 @@ pub enum FastloaderKind {
     /// Professional DOS, expansion-port version (Release 3 KERNAL).
     #[serde(rename = "profdos")]
     ProfDos,
+    /// Turbo Trans: the cable on port A, a button on drive 8's NMI.
+    #[serde(rename = "turbotrans")]
+    TurboTrans,
 }
 
 impl FastloaderKind {
     pub fn name(self) -> &'static str {
         match self {
             FastloaderKind::ProfDos => "profdos",
+            FastloaderKind::TurboTrans => "turbotrans",
         }
     }
+
+    /// The cable is on the VIA's port A (CA1/CA2), not port B (CB1/CB2).
+    pub fn cable_on_port_a(self) -> bool {
+        self == FastloaderKind::TurboTrans
+    }
+
+    /// Every cartridge name, for messages.
+    pub const NAMES: &'static str = "profdos | turbotrans | none";
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
             "profdos" | "prof-dos" | "profdos-r3" | "professional-dos" | "professionaldos" => {
                 Some(FastloaderKind::ProfDos)
             }
+            "turbotrans" | "turbo-trans" | "tt" => Some(FastloaderKind::TurboTrans),
             _ => None,
         }
     }
 }
 
-/// The cartridge VIA's port hooks: port B is the cable, CB2's falling edge is the strobe
-/// to the drives.
+/// The cartridge VIA's port hooks: the cable's port (B for Professional DOS, A for Turbo
+/// Trans) reads the wired-AND with the drives, and its C2 line's falling edge is the
+/// strobe to the drives. The other port has nothing on it.
 struct CartViaBackend<'a> {
     /// The cabled drives' port A, wired-AND (0xff without a cabled drive).
     drives: u8,
-    cb2: &'a mut u32,
-    cb2_fell: &'a mut bool,
+    port_a: bool,
+    /// The cable port's C2 line as the VIA last drove it.
+    c2: &'a mut u32,
+    c2_fell: &'a mut bool,
+}
+
+impl CartViaBackend<'_> {
+    fn pins(&self, ctx: &ViaContext, pr: usize, ddr: usize, cable: bool) -> u8 {
+        let d = ctx.via[ddr];
+        let out = ctx.via[pr] | !d;
+        let pins = if cable { out & self.drives } else { out };
+        (ctx.via[pr] & d) | (pins & !d)
+    }
+
+    fn c2(&mut self, state: u32) {
+        if *self.c2 != 0 && state == 0 {
+            *self.c2_fell = true;
+        }
+        *self.c2 = state;
+    }
 }
 
 impl ViaBackend for CartViaBackend<'_> {
     fn read_pra(&mut self, ctx: &ViaContext, _addr: usize) -> Option<u8> {
-        // Nothing on port A: the pins read what the VIA drives, and high as inputs.
-        Some(ctx.via[VIA_PRA] | !ctx.via[VIA_DDRA])
+        Some(self.pins(ctx, VIA_PRA, VIA_DDRA, self.port_a))
     }
 
     fn read_prb(&mut self, ctx: &ViaContext) -> Option<u8> {
-        let ddrb = ctx.via[VIA_DDRB];
-        let pins = (ctx.via[VIA_PRB] | !ddrb) & self.drives;
-        Some((ctx.via[VIA_PRB] & ddrb) | (pins & !ddrb))
+        Some(self.pins(ctx, VIA_PRB, VIA_DDRB, !self.port_a))
+    }
+
+    fn set_ca2(&mut self, _ctx: &ViaContext, state: u32) {
+        if self.port_a {
+            self.c2(state);
+        }
     }
 
     fn set_cb2(&mut self, _ctx: &ViaContext, state: u32, _offset: u64) {
-        if *self.cb2 != 0 && state == 0 {
-            *self.cb2_fell = true;
+        if !self.port_a {
+            self.c2(state);
         }
-        *self.cb2 = state;
     }
 }
 
@@ -82,9 +125,10 @@ impl ViaBackend for CartViaBackend<'_> {
 pub struct FastloaderCart {
     pub kind: FastloaderKind,
     via: ViaContext,
-    /// CB2 as the VIA last drove it (high at reset).
+    /// The cable port's C2 line (CB2, or CA2 on a Turbo Trans) as the VIA last drove it
+    /// (high at reset).
     cb2: u32,
-    /// CB2 fell since the drives last took the strobe.
+    /// That line fell since the drives last took the strobe.
     cb2_fell: bool,
     /// The KERNAL the cartridge stands in for, put back when it comes out.
     pub(crate) saved_kernal: Box<[u8; 0x2000]>,
@@ -110,7 +154,8 @@ impl FastloaderCart {
     }
 
     fn with_backend<R>(&mut self, drives: u8, f: impl FnOnce(&mut ViaContext, &mut CartViaBackend) -> R) -> R {
-        let mut b = CartViaBackend { drives, cb2: &mut self.cb2, cb2_fell: &mut self.cb2_fell };
+        let port_a = self.kind.cable_on_port_a();
+        let mut b = CartViaBackend { drives, port_a, c2: &mut self.cb2, c2_fell: &mut self.cb2_fell };
         f(&mut self.via, &mut b)
     }
 
@@ -145,20 +190,23 @@ impl FastloaderCart {
         viacore::viacore_peek_no_hooks(&self.via, addr & 0x0f)
     }
 
-    /// What the cartridge puts on the cable: port B's outputs, inputs high.
+    /// What the cartridge puts on the cable: the cable port's outputs, inputs high.
     pub fn cable_out(&self) -> u8 {
-        self.via.via[VIA_PRB] | !self.via.via[VIA_DDRB]
+        let (pr, ddr) = if self.kind.cable_on_port_a() { (VIA_PRA, VIA_DDRA) } else { (VIA_PRB, VIA_DDRB) };
+        self.via.via[pr] | !self.via.via[ddr]
     }
 
-    /// CB2 fell since the last call: the drives take a CB1 strobe.
+    /// The cable port's C2 fell since the last call: the drives take a CB1 strobe.
     pub fn take_strobe(&mut self) -> bool {
         std::mem::take(&mut self.cb2_fell)
     }
 
-    /// A drive's `$1801` handshake reached the cartridge: CB1 falls at `clk`.
+    /// A drive's `$1801` handshake reached the cartridge: CB1 (CA1 on a Turbo Trans) falls
+    /// at `clk`.
     pub fn drive_strobe(&mut self, clk: u64, drives: u8) {
         self.sync(clk, drives);
-        self.with_backend(drives, |ctx, b| viacore::viacore_signal(ctx, b, viacore::VIA_SIG_CB1, viacore::VIA_SIG_FALL));
+        let line = if self.kind.cable_on_port_a() { viacore::VIA_SIG_CA1 } else { viacore::VIA_SIG_CB1 };
+        self.with_backend(drives, |ctx, b| viacore::viacore_signal(ctx, b, line, viacore::VIA_SIG_FALL));
     }
 
     /// The VIA's state for a checkpoint (a VICE-format VIA module).
@@ -186,7 +234,7 @@ impl FastloaderCart {
     }
 }
 
-/// The C64 side of the cable: the cartridge's port B when one is in, else CIA2's port B.
+/// The C64 side of the cable: the cartridge's cable port when one is in, else CIA2's port B.
 #[inline]
 pub(crate) fn c64_cable_out(cart: &Option<FastloaderCart>, cia2_pb: u8) -> u8 {
     match cart {

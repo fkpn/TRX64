@@ -89,6 +89,72 @@ fn both_strobes_and_the_data_cross_the_cartridge_via() {
     assert_eq!(m.drive8.drive_peek(0x180F) & 0xA5, 0xA5 & 0x3C, "the drive sees the wired-AND");
 }
 
+/// The Turbo Trans cartridge: the same VIA with the cable on port A — the drive's strobe falls
+/// on CA1, CA2's pulse falls on the drive's VIA1 CB1 — and a button on drive 8's NMI.
+#[test]
+fn the_turbo_trans_cable_runs_on_port_a() {
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    let kernal = m.kernal_rom.to_vec();
+    m.attach_fastloader(FastloaderKind::TurboTrans, &kernal, "stock").expect("the cartridge");
+    m.cold_reset();
+    m.drive8.set_parallel_cable(ParallelCableKind::Standard);
+    run(&mut m, 2_500_000);
+    let drive = [
+        0xA9, 0x0A, 0x8D, 0x0C, 0x18, // LDA #$0A STA $180C  PCR: CA2 pulse, CB1 falling
+        0xA9, 0xFF, 0x8D, 0x03, 0x18, // LDA #$FF STA $1803  DDRA out
+        0xA9, 0x3C, 0x8D, 0x01, 0x18, // LDA #$3C STA $1801  data + handshake → cart CA1
+        0x4C, 0x0F, 0x03, //             JMP $030F
+    ];
+    for (i, b) in drive.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    let c64 = [
+        0x78, //                         SEI
+        0xA9, 0x00, 0x8D, 0x03, 0xDF, // LDA #$00 STA $DF03  DDRA in
+        0xA9, 0x0A, 0x8D, 0x0C, 0xDF, // LDA #$0A STA $DF0C  PCR: CA2 pulse out, CA1 falling
+        // C00B
+        0xAD, 0x0D, 0xDF, //             LDA $DF0D
+        0x29, 0x02, //                   AND #$02
+        0xF0, 0xF9, //                   BEQ $C00B
+        0xAD, 0x01, 0xDF, //             LDA $DF01   (clears CA1, pulses CA2)
+        0x8D, 0xFE, 0xC0, //             STA $C0FE
+        0xA9, 0xFF, 0x8D, 0x03, 0xDF, // LDA #$FF STA $DF03  DDRA out
+        0xA9, 0xA5, 0x8D, 0x01, 0xDF, // LDA #$A5 STA $DF01  data + CA2 pulse → drive CB1
+        0xEE, 0xFF, 0xC0, //             INC $C0FF
+        0x4C, 0x28, 0xC0, //             JMP $C028
+    ];
+    m.poke(DONE, &[0]);
+    m.poke(0xC000, &c64);
+    m.c64_core.reg_pc = 0xC000;
+    run(&mut m, 100_000);
+    assert_eq!(m.read_full(DONE), 1, "the C64 saw the drive's strobe on the cartridge's CA1");
+    assert_eq!(m.read_full(0xC0FE), 0x3C, "and read the drive's byte on port A");
+    assert_eq!(m.fastloader.as_ref().unwrap().cable_out(), 0xA5);
+    assert_ne!(m.drive8.drive_peek(0x180D) & 0x10, 0, "CA2's pulse fell on the drive's VIA1 CB1");
+    assert_eq!(m.drive8.drive_peek(0x180F) & 0xA5, 0xA5 & 0x3C, "the drive sees the wired-AND");
+
+    // The button: the drive leaves its loop through the NMI (the I flag does not mask it).
+    let sp = m.drive8.core.reg_sp;
+    assert!((0x030F..=0x0311).contains(&m.drive8.core.reg_pc), "the drive sits in its loop");
+    m.fastloader_button().expect("a Turbo Trans has a button");
+    run(&mut m, 20);
+    let pc = m.drive8.core.reg_pc;
+    assert!(!(0x030F..=0x0311).contains(&pc) || m.drive8.core.reg_sp != sp, "the drive took the NMI (pc ${pc:04X})");
+}
+
+#[test]
+fn only_the_turbo_trans_has_a_button() {
+    let mut m = Machine::new();
+    assert!(m.fastloader_button().is_err(), "no cartridge");
+    m.attach_fastloader(FastloaderKind::ProfDos, &[0; 0x2000], "x").unwrap();
+    assert!(m.fastloader_button().is_err(), "the ProfDOS cartridge has none");
+    assert_eq!(FastloaderKind::parse("Turbo Trans"), Some(FastloaderKind::TurboTrans));
+}
+
 #[test]
 fn pulling_the_cartridge_gives_the_kernal_back() {
     let Some((mut m, kernal)) = booted() else { return };

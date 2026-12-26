@@ -647,7 +647,7 @@ impl<'a> DriveCore6510Bus for DriveBus<'a> {
         if self.speeder.fitted() {
             let clk = self.clk();
             let mut changed = false;
-            let r = self.speeder.write(addr, clk, &mut changed);
+            let r = self.speeder.write(addr, val, clk, &mut changed);
             if changed {
                 self.speed_switched(clk);
             }
@@ -2373,6 +2373,27 @@ impl Drive1541 {
         }
     }
 
+    /// The Turbo Trans RAM disk for a checkpoint (its non-zero 1 KiB pages), with that
+    /// board fitted.
+    pub fn turbotrans_bytes(&self) -> Option<Vec<u8>> {
+        self.speeder.tt_ram_bytes()
+    }
+
+    /// Put the Turbo Trans RAM back from [`Self::turbotrans_bytes`]; `None` clears it.
+    pub fn restore_turbotrans_bytes(&mut self, bytes: Option<&[u8]>) -> Result<(), String> {
+        self.speeder.restore_tt_ram(bytes)
+    }
+
+    /// Pull the drive CPU's NMI line for a moment (the Turbo Trans cartridge's button):
+    /// the CPU takes the NMI after its current instruction.
+    pub fn pulse_nmi(&mut self) {
+        if !self.powered {
+            return;
+        }
+        self.int.global_pending_int |= crate::drive_6510core::IK_NMI;
+        self.int.nmi_clk = self.core.clk;
+    }
+
     /// The Phantom board's state for a checkpoint (phantom.rs), with that board fitted.
     pub fn phantom_bytes(&self) -> Option<Vec<u8>> {
         let p = self.phantom.as_deref()?;
@@ -2480,6 +2501,7 @@ impl Drive1541 {
         for b in self.exp_ram.iter_mut().flatten() {
             b.fill(0);
         }
+        self.speeder.clear_ram();
         if let Some(p) = self.phantom.as_deref_mut() {
             p.ram.fill(0);
         }

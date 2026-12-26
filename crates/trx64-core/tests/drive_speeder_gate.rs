@@ -167,6 +167,77 @@ fn the_expert_addon_sits_at_8000_over_the_dos() {
 /// The SuperCard+: its ROM's 2 KiB window at $1000-$17FF (the open-bus gap) in a 1541 and,
 /// moved with the board, in a 1571; no other board fits a 1571. The CPU reads it too.
 #[test]
+fn the_turbotrans_board_pages_its_ram_and_rides_a_checkpoint() {
+    // ROM slices told apart: byte = slice number.
+    let rom: Vec<u8> = (0..0x8000).map(|i| (i >> 13) as u8 + 0x10).collect();
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    run(&mut m, 2_500_000);
+    let stock_c000 = m.drive8.drive_peek(0xc000);
+    let stock_a000 = m.drive8.drive_peek(0xa000);
+    m.drive8.set_ram_expansion(0x10).expect("$A000 bank");
+    m.drive8.set_speeder(SpeederKind::TurboTrans).expect("a 1541 takes it");
+    assert!(m.drive8.set_speeder_rom(Some(vec![0; 0x4000])).is_err(), "the ROM is 32 KiB");
+    m.drive8.set_speeder_rom(Some(rom.clone())).expect("ROM");
+    m.drive8.power_on_reset();
+    run(&mut m, 10);
+    // Power-on: the board ROM, slices C000/A000/8000/E000 in that order; $A000 is the bank.
+    assert_eq!(m.drive8.drive_peek(0xc000), 0x10);
+    assert_eq!(m.drive8.drive_peek(0x8000), 0x12);
+    assert_eq!(m.drive8.drive_peek(0xe000), 0x13);
+    assert_eq!(m.drive8.drive_peek(0xa000), 0x00, "the $A000 bank covers the ROM slice");
+
+    // The drive CPU: RAM window on, page 2, a byte in each half, a byte at $A000, ROM off.
+    let prog = [
+        0x8D, 0x00, 0x28, //             STA $2800  RAM window on
+        0x8D, 0x00, 0x48, //             STA $4800  page 0
+        0x8D, 0x00, 0x50, //             STA $5000  page 1
+        0x8D, 0x00, 0x50, //             STA $5000  page 2
+        0xA9, 0x5A, 0x8D, 0x23, 0x68, // LDA #$5A STA $6823
+        0xA9, 0xA5, 0x8D, 0x23, 0x70, // LDA #$A5 STA $7023
+        0xA9, 0x77, 0x8D, 0x00, 0xA0, // LDA #$77 STA $A000  (board ROM on: the bank takes it)
+        0x8D, 0x00, 0x08, //             STA $0800  board ROM off
+        0xA9, 0x66, 0x8D, 0x01, 0xA0, // LDA #$66 STA $A001  (board ROM off: dropped)
+        0x4C, 0x23, 0x03, //             JMP *
+    ];
+    for (i, b) in prog.iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    run(&mut m, 2_000);
+    assert_eq!(m.drive8.core.reg_pc, 0x0323, "the program ran");
+    assert_eq!(m.drive8.drive_peek(0x6823), 0x5a);
+    assert_eq!(m.drive8.drive_peek(0x6c23), 0x5a, "1 KiB mirrored through $6800-$6FFF");
+    assert_eq!(m.drive8.drive_peek(0x7023), 0xa5, "the second 256 KiB");
+    assert_eq!(m.drive8.drive_peek(0xc000), stock_c000, "board ROM off: the drive ROM's DOS");
+    assert_eq!(m.drive8.drive_peek(0xa000), stock_a000, "and $A000 over the bank");
+    let bytes = m.drive8.turbotrans_bytes().expect("the board's RAM");
+    assert_eq!(bytes.len(), 2 * 0x402, "two non-zero pages");
+
+    // A checkpoint: the switches, the page and the RAM come back.
+    let blob = trx64_core::drive_snapshot::capture_drive1541(&mut m.drive8.clone());
+    let cp = capture_runtime_checkpoint(&m, "", "", Some(&blob), None, None, None);
+    assert!(cp.get("driveTurboTrans").is_some());
+    let mut m2 = Machine::new();
+    m2.boot_from_dir(&dir).expect("boot ROMs");
+    m2.drive8.set_speeder(SpeederKind::TurboTrans).unwrap();
+    m2.drive8.set_speeder_rom(Some(rom.clone())).unwrap();
+    restore_runtime_checkpoint(&mut m2, &cp).expect("restore");
+    assert_eq!(m2.drive8.drive_peek(0x6823), 0x5a);
+    assert_eq!(m2.drive8.drive_peek(0x7023), 0xa5);
+    assert_eq!(m2.drive8.drive_peek(0xc000), stock_c000);
+    assert_eq!(m2.drive8.turbotrans_bytes(), Some(bytes));
+
+    // A power cycle clears the RAM disk and turns the board ROM back on.
+    m2.set_drive_power(trx64_core::drive::DrivePosition::A, false).unwrap();
+    m2.set_drive_power(trx64_core::drive::DrivePosition::A, true).unwrap();
+    assert_eq!(m2.drive8.turbotrans_bytes(), Some(vec![]));
+    assert_eq!(m2.drive8.drive_peek(0xc000), 0x10);
+}
+
+#[test]
 fn the_supercard_rom_sits_at_1000_in_a_1541_and_a_1571() {
     use trx64_core::drive::Board;
     use trx64_core::drive::DrivePosition;
