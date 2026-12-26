@@ -8,7 +8,7 @@
 #   name       = text shown by /speeder list
 #   parallel   = "standard"              user-port parallel cable
 #   driveram   = "4000" | "6000,8000"    8 KiB drive RAM banks at $2000/$4000/$6000/$8000/$A000
-#   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert"   board in the drive
+#   driveboard = "profdos-r3r4" | "diskdemon" | "phantom" | "speeddos-expert" | "supercard-plus"
 #   expanded   = file                    the board's ROM (Denise's "Expanded" slot)
 #   drive      = file                    the drive DOS (Denise's 1541 slot)
 #   kernal     = file                    the C64 KERNAL...
@@ -135,6 +135,15 @@ driveboard = "phantom"
 expanded   = "Phantom/Intel.27256.Drive.Board.EPROM.cachefix.bin"
 kernal     = "Phantom/Phantom.Kernal.V1.07.bin"
 
+# Utilities Unlimited SuperCard+: a copier board, not a fast loader. Its ROM shows at
+# $1000-$17FF and it spools a track into the 8 KiB RAM at $6000. Stock KERNAL and DOS; the
+# SuperCard+ software disk drives it. Fits a 1541 and a 1570/1571.
+[supercard-plus]
+name       = "SuperCard+ copier board (8 KiB drive RAM at $6000)"
+driveram   = "6000"
+driveboard = "supercard-plus"
+expanded   = "SuperCardPlus/supercard.rom"
+
 # Not built yet: the board below.
 # [profdos-v1]
 # name       = "Professional DOS v1"
@@ -153,4 +162,3 @@ kernal     = "Phantom/Phantom.Kernal.V1.07.bin"
 # ── Expansion-port-only and others ──────────────────────────────────────────────────────
 # [turbotrans]   driveboard = "turbotrans", expanded = TurboTrans/expanded_v34.rom, fastloader = "turbotrans"
 # [stardos]      fastloader = "stardos"
-# [supercard]    driveboard = "supercard" (8 KiB drive RAM + ROM), no KERNAL

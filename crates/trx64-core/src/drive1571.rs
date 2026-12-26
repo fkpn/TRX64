@@ -89,6 +89,8 @@ struct Bus1571<'a> {
     ram4: bool,
     ram6: bool,
     rom: &'a [u8; 0x8000],
+    /// A SuperCard+ board's ROM, read at `$1000-$17FF` (drive_speeder.rs).
+    board_rom: Option<&'a [u8]>,
     via1: &'a mut ViaContext,
     via1_irq: &'a mut Via1Irq,
     iecbus: &'a mut IecbusT,
@@ -203,6 +205,9 @@ impl DriveCore6510Bus for Bus1571<'_> {
                 None => self.cia_read(addr),
             },
             0x80..=0xff => self.rom[(addr & 0x7fff) as usize],
+            0x10..=0x17 if self.board_rom.is_some() => {
+                crate::drive_speeder::supercard_byte(self.board_rom, addr).unwrap_or(*self.cpu_last_data)
+            }
             _ => return *self.cpu_last_data, // drive_read_free
         };
         *self.cpu_last_data = v;
@@ -302,6 +307,8 @@ pub struct Drive1571 {
     ram6: bool,
     rom: Box<[u8; 0x8000]>,
     rom_next: Option<Box<[u8; 0x8000]>>,
+    /// A SuperCard+ board's ROM at `$1000-$17FF` (drive_speeder.rs); the drive sets it.
+    board_rom: Option<std::sync::Arc<Vec<u8>>>,
     via1: ViaContext,
     via1_irq: Via1Irq,
     via2: ViaContext,
@@ -342,6 +349,7 @@ impl Drive1571 {
             ram6: false,
             rom: Box::new([0u8; 0x8000]),
             rom_next: None,
+            board_rom: None,
             via1: new_via1_ctx(),
             via1_irq: Via1Irq::new(),
             via2: new_via2_ctx(),
@@ -415,6 +423,11 @@ impl Drive1571 {
         if let Some(rom) = self.rom_next.take() {
             self.rom = rom;
         }
+    }
+
+    /// Fit or remove a SuperCard+ board's ROM (`$1000-$17FF`).
+    pub fn set_board_rom(&mut self, rom: Option<std::sync::Arc<Vec<u8>>>) {
+        self.board_rom = rom;
     }
 
     /// `Drive%iRAM4000` / `Drive%iRAM6000` (iec-resources.c:285-294, drive-check.c:214-240): the
@@ -577,6 +590,7 @@ impl Drive1571 {
             ram4: self.ram4,
             ram6: self.ram6,
             rom: &self.rom,
+            board_rom: self.board_rom.as_deref().map(|r| &r[..]),
             via1: &mut self.via1,
             via1_irq: &mut self.via1_irq,
             iecbus: &mut self.iecbus,
@@ -693,7 +707,7 @@ impl Drive1571 {
                 }
             }
             0x80..=0xff => self.rom[(addr & 0x7fff) as usize],
-            _ => self.cpu_last_data,
+            _ => crate::drive_speeder::supercard_byte(self.board_rom.as_deref().map(|r| &r[..]), addr).unwrap_or(self.cpu_last_data),
         }
     }
 
@@ -1176,6 +1190,7 @@ mod tests {
             ram4: false,
             ram6: false,
             rom: &d.rom,
+            board_rom: None,
             via1: &mut d.via1,
             via1_irq: &mut d.via1_irq,
             iecbus: &mut d.iecbus,
@@ -1229,6 +1244,7 @@ mod tests {
                 ram4: r4,
                 ram6: r6,
                 rom: &d.rom,
+                board_rom: None,
                 via1: &mut d.via1,
                 via1_irq: &mut d.via1_irq,
                 iecbus: &mut d.iecbus,

@@ -163,3 +163,50 @@ fn the_expert_addon_sits_at_8000_over_the_dos() {
     assert_eq!(m.drive8.drive_ram_read(0x10), addon[0x123]);
     assert_eq!(m.drive8.drive_ram_read(0x11), 0xff);
 }
+
+/// The SuperCard+: its ROM's 2 KiB window at $1000-$17FF (the open-bus gap) in a 1541 and,
+/// moved with the board, in a 1571; no other board fits a 1571. The CPU reads it too.
+#[test]
+fn the_supercard_rom_sits_at_1000_in_a_1541_and_a_1571() {
+    use trx64_core::drive::Board;
+    use trx64_core::drive::DrivePosition;
+    let rom: Vec<u8> = (0..0x2000).map(|i| (i * 13 + 5) as u8).collect();
+    let mut m = Machine::new();
+    let open = m.drive8.drive_peek(0x1000);
+    m.drive8.set_speeder(SpeederKind::SuperCardPlus).expect("a 1541 takes it");
+    assert_eq!(m.drive8.drive_peek(0x1000), open, "no ROM: the gap stays open");
+    assert!(m.drive8.set_speeder_rom(Some(vec![0; 0x600])).is_err());
+    m.drive8.set_speeder_rom(Some(rom.clone())).expect("an 8 KiB image");
+    assert_eq!(m.drive8.drive_peek(0x1000), rom[0]);
+    assert_eq!(m.drive8.drive_peek(0x17ff), rom[0x7ff]);
+    assert_eq!(m.drive8.drive_peek(0x0fff), m.drive8.drive_peek(0x07ff), "below: the RAM mirror");
+
+    // The board goes with the drive to a 1571.
+    m.set_drive_power(DrivePosition::A, false).unwrap();
+    m.set_drive_board(DrivePosition::A, Board::B1571).expect("A off: type change");
+    assert_eq!(m.drive8.speeder(), SpeederKind::SuperCardPlus);
+    assert_eq!(m.drive8.drive_peek(0x1000), rom[0]);
+    assert_eq!(m.drive8.drive_peek(0x1234), rom[0x234]);
+    m.drive8.set_ram_expansion(0x04).expect("a 1571 takes RAM at $6000");
+    assert!(m.drive8.set_speeder(SpeederKind::ProfDosR3R4).is_err(), "no ProfDOS board in a 1571");
+    m.drive8.set_speeder(SpeederKind::None).unwrap();
+    assert_ne!(m.drive8.drive_peek(0x1000), rom[0]);
+    m.drive8.set_speeder(SpeederKind::SuperCardPlus).unwrap();
+    m.drive8.set_speeder_rom(Some(rom.clone())).unwrap();
+    assert_eq!(m.drive8.drive_peek(0x1000), rom[0], "refitted, with its ROM");
+
+    // The 1541's CPU: LDA $1123 / STA $10 / JMP *.
+    let Some(dir) = rom_dir() else { return };
+    let mut m = Machine::new();
+    m.boot_from_dir(&dir).expect("boot ROMs");
+    run(&mut m, 2_500_000);
+    m.drive8.set_speeder(SpeederKind::SuperCardPlus).expect("board");
+    m.drive8.set_speeder_rom(Some(rom.clone())).expect("ROM");
+    for (i, b) in [0xAD, 0x23, 0x11, 0x85, 0x10, 0x4C, 0x05, 0x03].iter().enumerate() {
+        m.drive8.drive_ram_write(0x0300 + i as u16, *b);
+    }
+    m.drive8.core.reg_pc = 0x0300;
+    m.drive8.core.reg_p |= 0x04;
+    run(&mut m, 10_000);
+    assert_eq!(m.drive8.drive_ram_read(0x10), rom[0x123]);
+}

@@ -47,6 +47,13 @@
 //! `$8000` or `$A000` covers the ROM where it is fitted. The C64 side enters the Add-on
 //! through its jump table at `$8000` (M-E); the DOS has no hook into it.
 //!
+//! # SuperCard+ (Denise `speeder == 15`)
+//!
+//! Utilities Unlimited's copier board (Jim Drew, 1988-89), for the 1541 and the 1570/1571:
+//! its ROM is read at `$1000-$17FF` (the 2 KiB window of the board ROM, `addr & $7FF`),
+//! the open-bus gap of both drives; the 8 KiB of RAM it spools a track into is the drive
+//! RAM expansion at `$6000` (`driveram 6000`). The C64 copier software drives it.
+//!
 //! # The 2 MHz clock in TRX64's drive model
 //!
 //! The drive's `core.clk` counts CPU cycles; the VIAs count them too, so their timers run
@@ -89,6 +96,10 @@ pub enum SpeederKind {
     /// SpeedDOS Expert: the Expert Add-on ROM at `$8000-$BFFF` over any SpeedDOS DOS.
     #[serde(rename = "speeddos-expert")]
     SpeedDosExpert,
+    /// Utilities Unlimited SuperCard+ (Denise speeder 15): a 2 KiB ROM window at
+    /// `$1000-$17FF`, in a 1541 or a 1570/1571; its RAM is the expansion at `$6000`.
+    #[serde(rename = "supercard-plus")]
+    SuperCardPlus,
 }
 
 impl SpeederKind {
@@ -99,6 +110,7 @@ impl SpeederKind {
             SpeederKind::DiskDemon => "diskdemon",
             SpeederKind::Phantom => "phantom",
             SpeederKind::SpeedDosExpert => "speeddos-expert",
+            SpeederKind::SuperCardPlus => "supercard-plus",
         }
     }
 
@@ -111,6 +123,9 @@ impl SpeederKind {
             "diskdemon" | "disk-demon" => Some(SpeederKind::DiskDemon),
             "phantom" | "the-phantom" | "trilogic-phantom" => Some(SpeederKind::Phantom),
             "speeddos-expert" | "expert" | "expert-addon" | "speeddos-expert-addon" => Some(SpeederKind::SpeedDosExpert),
+            "supercard-plus" | "supercard+" | "supercardplus" | "super-card-plus" | "super-card+" | "supercard" | "sc+" => {
+                Some(SpeederKind::SuperCardPlus)
+            }
             _ => None,
         }
     }
@@ -123,11 +138,17 @@ impl SpeederKind {
             SpeederKind::DiskDemon => &[2 * PROFDOS_ROM_SIZE],
             SpeederKind::Phantom => &[crate::phantom::PHANTOM_ROM_SIZE],
             SpeederKind::SpeedDosExpert => &[0x1000, 0x2000, 0x4000, 0x8000],
+            SpeederKind::SuperCardPlus => &[0x800, 0x1000, 0x2000],
         }
     }
 
     /// Every board name, for messages.
-    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | none";
+    pub const NAMES: &'static str = "profdos-r3r4 | diskdemon | phantom | speeddos-expert | supercard-plus | none";
+
+    /// The drives a board fits: every board a 1541; the SuperCard+ a 1570/1571 too.
+    pub fn fits_1571(self) -> bool {
+        matches!(self, SpeederKind::None | SpeederKind::SuperCardPlus)
+    }
 }
 
 /// The board's state for a checkpoint ([`crate::drive::DrivePart`]).
@@ -321,21 +342,29 @@ impl Speeder {
             },
             // The drive decodes the Phantom (phantom.rs): it switches off with its VIA.
             // The Expert ROM sits under the RAM expansion ([`Self::low_rom`]).
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
         }
     }
 
-    /// SpeedDOS Expert: the Add-on ROM at `$8000-$BFFF`, read after the RAM expansion (a
-    /// bank fitted there covers it). `None` elsewhere, for other boards, and without a ROM
-    /// (the drive ROM's own `$8000-$BFFF` then shows).
+    /// The plain ROM windows, read after the RAM expansion (a bank fitted there covers
+    /// them). SpeedDOS Expert: the Add-on ROM at `$8000-$BFFF`. SuperCard+: its ROM's 2 KiB
+    /// window at `$1000-$17FF`. `None` elsewhere, for other boards, and without a ROM (the
+    /// stock map then shows).
     #[inline]
     pub fn low_rom(&self, addr: u16) -> Option<u8> {
-        if self.kind != SpeederKind::SpeedDosExpert || addr & 0xc000 != 0x8000 {
-            return None;
+        match self.kind {
+            SpeederKind::SpeedDosExpert if addr & 0xc000 == 0x8000 => {
+                let r = self.rom.as_ref()?;
+                Some(r.get((addr & 0x3fff) as usize).copied().unwrap_or(0xff))
+            }
+            SpeederKind::SuperCardPlus => supercard_byte(self.rom.as_deref().map(|r| &r[..]), addr),
+            _ => None,
         }
-        let r = self.rom.as_ref()?;
-        let off = (addr & 0x3fff) as usize;
-        Some(r.get(off).copied().unwrap_or(0xff))
+    }
+
+    /// The board ROM, shared (a 1570/1571 board reads the SuperCard+ ROM from it).
+    pub fn rom_arc(&self) -> Option<Arc<Vec<u8>>> {
+        self.rom.clone()
     }
 
     /// A write at `addr` (Denise `cpuWrite`, `speeder == 7`).
@@ -372,7 +401,7 @@ impl Speeder {
                 }
                 Access::Pass
             }
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert => Access::Pass,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => Access::Pass,
         }
     }
 
@@ -385,7 +414,7 @@ impl Speeder {
                 0xe000 => Some(self.top_byte(drive_rom, addr)),
                 _ => None,
             },
-            SpeederKind::Phantom | SpeederKind::SpeedDosExpert => None,
+            SpeederKind::Phantom | SpeederKind::SpeedDosExpert | SpeederKind::SuperCardPlus => None,
         }
     }
 
@@ -553,11 +582,23 @@ mod tests {
         assert_eq!(SpeederKind::parse("The Phantom"), Some(SpeederKind::Phantom));
         assert_eq!(SpeederKind::parse("SpeedDOS Expert"), Some(SpeederKind::SpeedDosExpert));
         assert_eq!(SpeederKind::parse("expert"), Some(SpeederKind::SpeedDosExpert));
+        assert_eq!(SpeederKind::parse("SuperCard+"), Some(SpeederKind::SuperCardPlus));
+        assert_eq!(SpeederKind::parse("super card plus"), Some(SpeederKind::SuperCardPlus));
         assert_eq!(SpeederKind::parse("warp9"), None);
     }
 }
 
 /// "16384 or 32768".
+/// The SuperCard+ ROM's byte at `addr` in its `$1000-$17FF` window (`addr & $7FF`), or
+/// `None` outside it or without a ROM.
+#[inline]
+pub fn supercard_byte(rom: Option<&[u8]>, addr: u16) -> Option<u8> {
+    if addr & 0xf800 != 0x1000 {
+        return None;
+    }
+    rom.map(|r| r[(addr & 0x7ff) as usize & (r.len() - 1)])
+}
+
 pub fn sizes_text(sizes: &[usize]) -> String {
     sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" or ")
 }

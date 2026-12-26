@@ -1127,6 +1127,7 @@ impl Drive1541 {
                 b.latch_rom();
                 b.set_number(self.dnr());
                 self.board_1571 = Some(b);
+                self.sync_board_1571_rom();
             }
             Board::B1541 => {
                 self.ram.fill(0);
@@ -2331,12 +2332,18 @@ impl Drive1541 {
         self.speeder.is_fast()
     }
 
-    /// Fit a speeder board, or remove it with `None`. Only a 1541 takes one. The board comes
+    /// Fit a speeder board, or remove it with `None`. A 1541 takes every board, a 1570/1571
+    /// the SuperCard+ ([`crate::drive_speeder::SpeederKind::fits_1571`]). The board comes
     /// up as at power-on (1 MHz); the drive is not reset here — a caller that changes the
     /// running DOS's memory map resets it ([`Self::power_on_reset`]).
     pub fn set_speeder(&mut self, kind: crate::drive_speeder::SpeederKind) -> Result<(), String> {
-        if kind != crate::drive_speeder::SpeederKind::None && self.board() != Board::B1541 {
-            return Err(format!("a {} takes no speeder board", self.board().name()));
+        let fits = match self.board() {
+            Board::B1541 => true,
+            Board::B1570 | Board::B1571 => kind.fits_1571(),
+            _ => kind == crate::drive_speeder::SpeederKind::None,
+        };
+        if !fits {
+            return Err(format!("a {} takes no {} board", self.board().name(), kind.name()));
         }
         // What the old board's fast cycles saved is the C64's time already: pay it out.
         self.stop_clk += self.speeder.take_credit(self.core.clk);
@@ -2351,7 +2358,19 @@ impl Drive1541 {
             self.phantom = phantom.then(|| Box::new(crate::phantom::PhantomBoard::new(self.core.clk)));
             self.phantom_reset();
         }
+        self.sync_board_1571_rom();
         Ok(())
+    }
+
+    /// A 1570/1571 reads a SuperCard+ ROM from its own board: hand it the speeder's ROM
+    /// while that board is fitted, take it away otherwise.
+    fn sync_board_1571_rom(&mut self) {
+        let rom = (self.speeder.kind == crate::drive_speeder::SpeederKind::SuperCardPlus)
+            .then(|| self.speeder.rom_arc())
+            .flatten();
+        if let Some(b) = self.board_1571.as_mut() {
+            b.set_board_rom(rom);
+        }
     }
 
     /// The Phantom board's state for a checkpoint (phantom.rs), with that board fitted.
@@ -2379,7 +2398,9 @@ impl Drive1541 {
 
     /// The board's own ROM (Denise's "expanded" firmware), or `None` to use the drive ROM's.
     pub fn set_speeder_rom(&mut self, rom: Option<Vec<u8>>) -> Result<(), String> {
-        self.speeder.set_rom(rom)
+        self.speeder.set_rom(rom)?;
+        self.sync_board_1571_rom();
+        Ok(())
     }
 
     // ── drive mechanics (mechanics.rs) ──────────────────────────────────────────
@@ -2591,6 +2612,7 @@ impl Drive1541 {
             self.phantom = phantom.then(|| Box::new(crate::phantom::PhantomBoard::new(self.core.clk)));
             self.phantom_reset();
         }
+        self.sync_board_1571_rom();
         if self.board() == Board::B1541 {
             self.rotation.mechanics = p.mechanics.unwrap_or_default();
         }

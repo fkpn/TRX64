@@ -821,7 +821,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   The pieces one by one:
   /parallel [unit] standard|off           user-port parallel cable
   /driveram [unit] 8000|2000,4000,…|off   drive RAM expansion, 8 KiB banks at $2000-$A000
-  /driveboard [unit] profdos-r3r4|diskdemon|phantom|speeddos-expert|none [rom]
+  /driveboard [unit] profdos-r3r4|diskdemon|phantom|speeddos-expert|supercard-plus|none [rom]
                                           board in the drive; its ROM is Denise's
                                           \"Expanded\" slot (resets the drive)
   /fastloader profdos <rom>|none          fast-loader cartridge in the expansion port
