@@ -212,9 +212,31 @@ struct CtrlStop {
 #[cfg(test)]
 const PAL_FRAME: u64 = 19_656;
 
-/// One audio window sent to the render thread: the SID writes in CPU order, the cycles
-/// they span, and the machine's Φ2 clock (Spec 863 — a switch re-samples reSID).
-type AudioWindow = (Vec<(u8, u8)>, u32, u32);
+/// One audio window sent to the render thread: the SID writes in CPU order, each with its
+/// cycle offset into the window (fork, P2b), the cycles they span, and the machine's Φ2
+/// clock (Spec 863 — a switch re-samples reSID).
+type AudioWindow = (Vec<(u8, u8, u32)>, u32, u32);
+
+/// SID writes as the audio hook captures them: `(reg, value, clk)`, `clk` the C64 cycle
+/// the write happened on.
+type SidWrites = Arc<Mutex<Vec<(u8, u8, u64)>>>;
+
+/// The audio path's SID write hook: every write, with its cycle, into `w`.
+fn sid_capture_hook(w: SidWrites) -> Box<dyn FnMut(u8, u8, u8, u64) + Send> {
+    Box::new(move |_chip, reg, value, clk| w.lock().unwrap().push((reg, value, clk)))
+}
+
+/// Fork, P2b — a window's writes with their cycles made offsets from the window's start
+/// `start` (reSID is clocked to each before it lands: [`SidAudioEngine::render_timed`]).
+/// A write stamped before `start` (none should be) counts as at the start.
+///
+/// [`SidAudioEngine::render_timed`]: trx64_core::resid_audio::SidAudioEngine::render_timed
+fn window_offsets(writes: Vec<(u8, u8, u64)>, start: u64) -> Vec<(u8, u8, u32)> {
+    writes
+        .into_iter()
+        .map(|(reg, value, clk)| (reg, value, clk.saturating_sub(start).min(u32::MAX as u64) as u32))
+        .collect()
+}
 
 /// Spec 863 — the pacing modes, by what they mean. Real time is the MODEL's frame rate
 /// (50.12 fps PAL, 59.83 NTSC), so the mode is "realtime"; "pal", what it was called while
@@ -613,11 +635,11 @@ pub struct State {
 struct AudioRenderThread {
     /// SID register writes captured by the machine's `set_sid_write_trace` hook
     /// since the last drain (CPU order, register masked to 0x00..0x1f). The hook
-    /// reports `(chip, reg, value, clk)` since Spec 855; this buffer keeps the
-    /// `(reg, value)` pair because the audio path here drives chip 0 only. Shared
+    /// reports `(chip, reg, value, clk)` since Spec 855; this buffer keeps
+    /// `(reg, value, clk)` because the audio path here drives chip 0 only. Shared
     /// with the hook (`Box<dyn FnMut + Send>`); drained + cleared every pull, then
-    /// sent (with the window's `d_cycles`) over the write-ring.
-    writes: std::sync::Arc<std::sync::Mutex<Vec<(u8, u8)>>>,
+    /// sent (offsets into the window, and its `d_cycles`) over the write-ring.
+    writes: SidWrites,
     /// The write-ring (emu→render). Each `audioDrain()` sends `(window writes in CPU
     /// order, d_cycles for that window)`; the render thread replays them into the
     /// persistent engine, closes the boundary, flushes → PCM. `Send` (the engine
@@ -16209,14 +16231,9 @@ fn export_session_audio(
     let mut engine = SidAudioEngine::new(ResidConfig::for_model(st.session.machine.model()));
     // The Send write-trace hook captures only (addr,value) bytes (the engine stays
     // on this thread). Drained into the engine per slice, exactly like streaming.rs.
-    let writes: Arc<Mutex<Vec<(u8, u8)>>> = Arc::new(Mutex::new(Vec::new()));
+    let writes: SidWrites = Arc::new(Mutex::new(Vec::new()));
     {
-        let w = Arc::clone(&writes);
-        st.session
-            .machine
-            .set_sid_write_trace(Some(Box::new(move |_chip, reg, value, _clk| {
-                w.lock().unwrap().push((reg, value));
-            })));
+        st.session.machine.set_sid_write_trace(Some(sid_capture_hook(Arc::clone(&writes))));
         // Prime reSID with the current SID register file (live state, not power-on).
         for reg in 0u8..=0x18 {
             let v = st.session.machine.read_full(0xD400 + reg as u16);
@@ -16236,18 +16253,13 @@ fn export_session_audio(
     while consumed < total_cycles {
         let want = slice_cycles.min(total_cycles - consumed);
         let clk_before = st.session.machine.cpu6510.clk;
+        // The hook stamps writes with the bus clock (the C64 core's).
+        let start = st.session.machine.c64_core.clk;
         run_inline(st, want);
         let d_cycles = st.session.machine.cpu6510.clk.wrapping_sub(clk_before) as u32;
-        // Drain this slice's SID writes (CPU order) → engine, close the boundary.
-        {
-            let mut pending = writes.lock().unwrap();
-            for &(addr, value) in pending.iter() {
-                engine.record_write(addr, value);
-            }
-            pending.clear();
-        }
-        engine.record_boundary(d_cycles);
-        engine.flush();
+        // This slice's SID writes (CPU order), each at its own cycle (fork, P2b).
+        let slice = std::mem::take(&mut *writes.lock().unwrap());
+        engine.render_timed(&window_offsets(slice, start), d_cycles);
         consumed += want;
     }
 
@@ -19879,16 +19891,8 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
 
     // ── First drain: install the capture hook + spawn the persistent render thread ──
     if st.audio_render.is_none() {
-        let writes: std::sync::Arc<std::sync::Mutex<Vec<(u8, u8)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        {
-            let w = std::sync::Arc::clone(&writes);
-            st.session
-                .machine
-                .set_sid_write_trace(Some(Box::new(move |_chip, reg, value, _clk| {
-                    w.lock().unwrap().push((reg, value));
-                })));
-        }
+        let writes: SidWrites = Arc::new(Mutex::new(Vec::new()));
+        st.session.machine.set_sid_write_trace(Some(sid_capture_hook(Arc::clone(&writes))));
         st.audio_hooked_generation = st.machine_generation;
         // Snapshot the live SID register file so the render thread primes reSID from the
         // live state (frequencies/PW/control already set), exactly like the run loop.
@@ -19945,14 +19949,10 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
                         Ok((window_writes, d_cycles, clock_hz)) => {
                             // Spec 863 — a model switch moved the clock: re-sample.
                             engine.set_clock_freq(clock_hz as f64);
-                            // Drain THIS window: replay writes (CPU order) → boundary →
-                            // flush → PCM, on the PERSISTENT engine. Identical to the
-                            // run loop's per-frame sequence.
-                            for (addr, value) in &window_writes {
-                                engine.record_write(*addr, *value);
-                            }
-                            engine.record_boundary(d_cycles);
-                            engine.flush();
+                            // Drain THIS window on the PERSISTENT engine: each write
+                            // (CPU order) lands at its own cycle (fork, P2b), then the
+                            // window's remaining cycles → PCM.
+                            engine.render_timed(&window_writes, d_cycles);
                             let mono = engine.take_pcm();
                             if !mono.is_empty() {
                                 let mut ring = pcm_thread.lock().unwrap();
@@ -20013,11 +20013,7 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
     if st.audio_hooked_generation != st.machine_generation {
         let w = st.audio_render.as_ref().map(|r| std::sync::Arc::clone(&r.writes));
         if let Some(w) = w {
-            st.session
-                .machine
-                .set_sid_write_trace(Some(Box::new(move |_chip, reg, value, _clk| {
-                    w.lock().unwrap().push((reg, value));
-                })));
+            st.session.machine.set_sid_write_trace(Some(sid_capture_hook(w)));
         }
         st.audio_hooked_generation = st.machine_generation;
     }
@@ -20026,13 +20022,15 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
     let clk_now = st.session.machine.c64_core.clk;
     let clock_hz = st.session.machine.timing().cpu_hz;
     let render = st.audio_render.as_mut().expect("audio_render present");
-    let d_cycles = clk_now.wrapping_sub(render.last_clk);
+    let start = render.last_clk;
+    let d_cycles = clk_now.wrapping_sub(start);
     render.last_clk = clk_now;
 
-    // Drain the captured writes (CPU order) and send the window to the render thread.
-    let captured: Vec<(u8, u8)> = {
+    // Drain the captured writes (CPU order), as offsets into this window, and send the
+    // window to the render thread.
+    let captured = {
         let mut pending = render.writes.lock().unwrap();
-        std::mem::take(&mut *pending)
+        window_offsets(std::mem::take(&mut *pending), start)
     };
     // reSID's emit cycle-count is a u32 window; clamp the (normally tiny per-pull)
     // delta defensively so a huge gap can't overflow the cast.

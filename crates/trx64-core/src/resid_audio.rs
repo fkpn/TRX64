@@ -147,6 +147,26 @@ impl SidAudioEngine {
         self.pcm.len() - before
     }
 
+    /// Fork (P2b) — one window of `d_cycles` with every write at its own cycle: reSID is
+    /// clocked up to a write's offset (cycles from the window's start) before the write
+    /// lands, as VICE's `sid_store` does. Replaying a window's writes all at its start
+    /// keeps only the last value of a register written many times a window — a `$D418`
+    /// sample player's waveform. Offsets are taken in order and clamped to the window.
+    /// Pending stream records are flushed first. Returns the PCM samples produced.
+    pub fn render_timed(&mut self, writes: &[(u8, u8, u32)], d_cycles: u32) -> usize {
+        self.flush();
+        let before = self.pcm.len();
+        let mut at = 0u32;
+        for &(reg, value, offset) in writes {
+            let offset = offset.clamp(at, d_cycles.max(at));
+            self.resid.emit_into(offset - at, &mut self.pcm);
+            at = offset;
+            self.resid.write(reg, value);
+        }
+        self.resid.emit_into(d_cycles.saturating_sub(at), &mut self.pcm);
+        self.pcm.len() - before
+    }
+
     /// Convenience: feed a whole pre-built write-stream and flush it.
     pub fn run_stream(&mut self, records: &[SidWriteRecord]) -> usize {
         self.pending.extend_from_slice(records);

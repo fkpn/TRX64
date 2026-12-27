@@ -277,10 +277,17 @@ impl Resid {
     /// delta. It says nothing about two engines diverging — fed the same deltas
     /// they produce the same counts (see the module docs).
     pub fn emit(&mut self, cycles: u32) -> Vec<i16> {
-        if cycles == 0 {
-            return Vec::new();
-        }
         let mut out: Vec<i16> = Vec::new();
+        self.emit_into(cycles, &mut out);
+        out
+    }
+
+    /// [`Self::emit`], appending to `out` (no allocation per call: a timed replay clocks
+    /// reSID once per register write).
+    pub fn emit_into(&mut self, cycles: u32, out: &mut Vec<i16>) {
+        if cycles == 0 {
+            return;
+        }
         let mut buf = [0i16; MAX_SAMPLES_PER_CALL];
         let mut dt = cycles as i32;
         let mut guard: u32 = 0;
@@ -300,7 +307,6 @@ impl Resid {
             }
             dt = rem;
         }
-        out
     }
 
     /// Size in bytes of reSID's synthesis-state blob (= `reSID::SID::State`).

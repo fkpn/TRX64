@@ -69,3 +69,38 @@ fn audio_drain_path_is_live() {
     // ~60 frames of real cycles ≈ >1s of audio → many thousands of mono i16 samples.
     assert!(total > 4_000, "audio drain produced steady PCM after running (got {total})");
 }
+
+/// Fork, P2b — a `$D418` sample player is heard. The writes of a window used to be replayed
+/// all at its start, so a register written thousands of times a second kept only its last
+/// value per window. Here a loop toggles the volume between 15 and 0 every ~100 cycles (a
+/// ~5 kHz square wave, the way a 4-bit sample player drives it): the PCM must swing at that
+/// rate, not at the rate the host drains audio.
+#[test]
+fn a_d418_sample_player_is_heard() {
+    let Some(engine) = engine_or_skip() else { return };
+    engine.exec_line("/power on");
+    for _ in 0..250 {
+        engine.pump_frame(19_656);
+    }
+    // SEI; loop: LDA #$0F; STA $D418; LDX #18; DEX; BNE; LDA #0; STA $D418; LDX #18; DEX;
+    // BNE; JMP loop.
+    let prog = "78 a9 0f 8d 18 d4 a2 12 ca d0 fd a9 00 8d 18 d4 a2 12 ca d0 fd 4c 01 c0";
+    let r = engine.exec_line(&format!("wr c000 {prog}"));
+    assert!(r.output.contains("24 byte"), "the player is in: {}", r.output);
+    engine.exec_line("g c000");
+    let _ = trx64_daemon::pull_audio_drain(engine.shared_state());
+    let mut pcm = Vec::new();
+    for _ in 0..50 {
+        engine.pump_frame(19_656);
+        pcm.extend(trx64_daemon::pull_audio_drain(engine.shared_state()).samples);
+    }
+    assert!(pcm.len() > 30_000, "about a second of audio ({} samples)", pcm.len());
+    // Skip the first frames (the filters settle), then count crossings of the mean.
+    let tail = &pcm[4410..];
+    let mean = tail.iter().map(|&s| s as f64).sum::<f64>() / tail.len() as f64;
+    let crossings = tail.windows(2).filter(|w| (w[0] as f64 - mean) * (w[1] as f64 - mean) < 0.0).count();
+    let per_sec = crossings as f64 * 44_100.0 / tail.len() as f64;
+    let swing = tail.iter().max().unwrap() - tail.iter().min().unwrap();
+    assert!(per_sec > 5_000.0, "the volume square wave comes through: {per_sec:.0} mean crossings/s");
+    assert!(swing > 1_000, "and is loud: swing {swing}");
+}
