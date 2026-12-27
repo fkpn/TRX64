@@ -178,6 +178,8 @@ struct App {
     /// Printable keys down now, by physical key, with the matrix ids their press sent: the
     /// release lifts exactly those, whatever the modifiers have done since.
     held_chars: std::collections::HashMap<PhysicalKey, Vec<&'static str>>,
+    /// Special keys down now (RETURN, cursor, F-keys …; not the modifiers), likewise.
+    held_special: std::collections::HashMap<PhysicalKey, Vec<&'static str>>,
     /// Inner size before the last resize, so the aspect snap can tell WHICH edge
     /// the user dragged and keep that one. See `aspect_snap`.
     last_size: (u32, u32),
@@ -214,6 +216,7 @@ impl App {
             mods: [false; 3],
             mods_down: [false; 3],
             held_chars: std::collections::HashMap::new(),
+            held_special: std::collections::HashMap::new(),
             last_size: (canvas.0 * 2, canvas.1 * 2),
             canvas,
         }
@@ -503,10 +506,14 @@ impl App {
                 for id in &ids {
                     self.engine.key_down(id);
                 }
+                if !matches!(ids.as_slice(), [id] if MOD_IDS.contains(id)) {
+                    self.held_special.insert(event.physical_key, ids);
+                }
             } else {
                 for id in ids.iter().rev() {
                     self.engine.key_up(id);
                 }
+                self.held_special.remove(&event.physical_key);
             }
             return;
         }
@@ -564,7 +571,7 @@ impl App {
     /// Let go of every C64 key the window holds (the window is going away, so the host
     /// releases will not reach us).
     fn release_all_keys(&mut self) {
-        for (_, ids) in self.held_chars.drain() {
+        for (_, ids) in self.held_chars.drain().chain(self.held_special.drain()) {
             for id in ids.iter().rev() {
                 self.engine.key_up(id);
             }

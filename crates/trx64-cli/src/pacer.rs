@@ -435,6 +435,9 @@ fn run(engine: Engine, sh: Arc<Shared>, notify: impl Fn()) {
                 // The display is the clock: emulate, hand over, and wait until the window
                 // presented it (Fifo returns at vblank).
                 let (tick, new_picture) = emulate(&mut scratch, &mut last_seq);
+                // Counted BEFORE the handoff: the window may present before this thread
+                // gets to wait, and that present must end the wait, not be missed.
+                let seen = *sh.presents.lock().unwrap();
                 if new_picture {
                     handoff(&mut scratch);
                 }
@@ -443,7 +446,6 @@ fn run(engine: Engine, sh: Arc<Shared>, notify: impl Fn()) {
                 }
                 if new_picture && tick.running {
                     let presents = sh.presents.lock().unwrap();
-                    let seen = *presents;
                     let timed_out = match sh.presented_cv.wait_timeout_while(presents, Duration::from_millis(100), |p| {
                         *p == seen && !sh.stop.load(Ordering::SeqCst)
                     }) {

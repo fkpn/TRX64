@@ -221,7 +221,9 @@ fn build_stream(
 fn fill<T: cpal::Sample + cpal::FromSample<f32>>(out: &mut [T], channels: usize, p: &mut Player) {
     let silence = T::from_sample(0.0f32);
     let available = p.rx.slots();
-    // Pre-roll: hold silence until the cushion is met, once.
+    // Pre-roll: hold silence until the cushion is met — at the start, and again after the
+    // buffer ran dry (a pause, a stall). Going on from an empty buffer would crackle for
+    // the seconds the rate control needs to fill it at ±0.5%.
     if !p.primed {
         if available >= p.target {
             p.primed = true;
@@ -260,5 +262,6 @@ fn fill<T: cpal::Sample + cpal::FromSample<f32>>(out: &mut [T], channels: usize,
     }
     if ran_dry {
         p.stats.underruns.fetch_add(1, Ordering::Relaxed);
+        p.primed = false;
     }
 }

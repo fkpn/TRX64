@@ -32,6 +32,15 @@ edition = "2021"
 version = "0.14.11"
 license = "GPL-3.0-or-later"
 
+# Fork: the fastest binary, for playing rather than developing:
+#   cargo build --profile dist -p trx64-cli      (target/dist/)
+# Whole-program optimization makes the core about 8% faster than `release`, and the build
+# several minutes longer, which is why `release` (and every test) does without it.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # TRX64 — Rust drop-in for the C64ReverseEngineeringMCP headless runtime.
 # Phase 1: behavior-identical replacement of the Node daemon behind ws://127.0.0.1:4312,
 # verified by trace-diff against the TS runtime as golden oracle.

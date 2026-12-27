@@ -221,9 +221,19 @@ type AudioWindow = (Vec<(u8, u8, u32)>, u32, u32);
 /// the write happened on.
 type SidWrites = Arc<Mutex<Vec<(u8, u8, u64)>>>;
 
-/// The audio path's SID write hook: every write, with its cycle, into `w`.
+/// The audio path's SID write hook: every write to chip 0, with its cycle, into `w`. The
+/// path has one engine, so a write to an extra SID must not land in chip 0's registers.
 fn sid_capture_hook(w: SidWrites) -> Box<dyn FnMut(u8, u8, u8, u64) + Send> {
-    Box::new(move |_chip, reg, value, clk| w.lock().unwrap().push((reg, value, clk)))
+    Box::new(move |chip, reg, value, clk| {
+        if chip == 0 {
+            w.lock().unwrap().push((reg, value, clk));
+        }
+    })
+}
+
+/// SID chip 0's registers `$D400-$D418` as they stand, to prime an engine with.
+fn sid_register_file(m: &trx64_core::Machine) -> Vec<(u8, u8)> {
+    (0u8..=0x18).map(|reg| (reg, m.read_full(0xD400 + reg as u16))).collect()
 }
 
 /// Fork, P2b — a window's writes with their cycles made offsets from the window's start
@@ -667,6 +677,11 @@ struct AudioRenderThread {
     /// `d_cycles`, but over the host's pull window) — so the engine advances by the
     /// REAL elapsed cycles (44100 samples/s at ~1 MHz real-time).
     last_clk: u64,
+    /// Fork: `State::audio_epoch` at the last drain. The epoch moves when the clock may
+    /// have jumped (a restore, a power cycle), which tells a jump from a long run.
+    epoch: u64,
+    /// Fork: the engine was made as an 8580 (its chip is the model's at the first drain).
+    is_8580: bool,
     /// Stop flag — set on drop; the render thread also exits when the `tx` is dropped
     /// (its `recv()` returns `Err`), so this is a belt-and-braces signal.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8425,8 +8440,12 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     None => return Response::err(id, -32602, "session/sid_digi_boost: enabled is true or false"),
                 }
             }
-            let model = st.session.machine.model();
-            let sid = if model.resid_model() == trx64_core::resid_ffi::MODEL_8580 { "8580" } else { "6581" };
+            // The chip that sounds: the live engine keeps the one it was made with.
+            let is_8580 = match &st.audio_render {
+                Some(r) => r.is_8580,
+                None => st.session.machine.model().resid_model() == trx64_core::resid_ffi::MODEL_8580,
+            };
+            let sid = if is_8580 { "8580" } else { "6581" };
             Response::ok(id, json!({
                 "digiBoost": if st.sid_digi_boost.load(Ordering::Relaxed) { "on" } else { "off" },
                 "sid": sid,
@@ -19936,13 +19955,11 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
         // Snapshot the live SID register file so the render thread primes reSID from the
         // live state (frequencies/PW/control already set), exactly like the run loop.
         let mut prime: Vec<(u8, u8)> = Vec::with_capacity(0x19);
-        for reg in 0u8..=0x18 {
-            let v = st.session.machine.read_full(0xD400 + reg as u16);
-            prime.push((reg, v));
-        }
+        prime.extend(sid_register_file(&st.session.machine));
         let last_clk = st.session.machine.c64_core.clk;
         let resid_cfg = ResidConfig::for_model(st.session.machine.model());
         let digi_boost = Arc::clone(&st.sid_digi_boost);
+        let epoch = st.audio_epoch;
 
         // Write-ring (emu→render) + PCM ring (render→main) + stop flag + progress.
         let (tx, rx) = std::sync::mpsc::channel::<AudioWindow>();
@@ -20023,6 +20040,8 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
             processed_cycles,
             sent_cycles: 0,
             last_clk,
+            epoch,
+            is_8580: resid_cfg.model == trx64_core::resid_ffi::MODEL_8580,
             stop,
             join: Some(join),
         });
@@ -20052,7 +20071,8 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
     // machine (bumped `machine_generation`) → the fresh SID has NO write-trace hook →
     // silence. Re-install the hook on the current SID, reusing the SAME writes ring the
     // render thread drains. The persistent render engine is untouched.
-    if st.audio_hooked_generation != st.machine_generation {
+    let rehooked = st.audio_hooked_generation != st.machine_generation;
+    if rehooked {
         let w = st.audio_render.as_ref().map(|r| std::sync::Arc::clone(&r.writes));
         if let Some(w) = w {
             st.session.machine.set_sid_write_trace(Some(sid_capture_hook(w)));
@@ -20063,9 +20083,36 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
     // ── Subsequent drain: send this window to the render thread, pop accumulated PCM ──
     let clk_now = st.session.machine.c64_core.clk;
     let clock_hz = st.session.machine.timing().cpu_hz;
+    let epoch = st.audio_epoch;
+    let mut registers = Vec::new();
+    {
+        // Fork: a restore or a power cycle moved the clock, so `clk_now - last_clk` is not
+        // time that passed. Rendering it would queue that much audio nobody ran (a snapshot
+        // an hour into a session: an hour), and the sound would be dead until reSID got
+        // through it. Such a window is dropped, and the engine takes the registers as they
+        // stand instead.
+        let r = st.audio_render.as_ref().expect("audio_render present");
+        let jumped = clk_now < r.last_clk
+            || rehooked
+            || (epoch != r.epoch && clk_now - r.last_clk > clock_hz as u64 / 2);
+        if jumped {
+            registers = sid_register_file(&st.session.machine);
+        }
+    }
     let render = st.audio_render.as_mut().expect("audio_render present");
+    render.epoch = epoch;
+    if !registers.is_empty() {
+        render.writes.lock().unwrap().clear();
+        render.last_clk = clk_now;
+        let writes = registers.into_iter().map(|(reg, v)| (reg, v, 0)).collect();
+        let _ = render.tx.send((writes, 0, clock_hz));
+        return AudioDrainData {
+            samples: render.pcm.lock().unwrap().drain(..).collect(),
+            sample_rate: AUDIO_SAMPLE_RATE,
+        };
+    }
     let start = render.last_clk;
-    let d_cycles = clk_now.wrapping_sub(start);
+    let d_cycles = clk_now - start;
     render.last_clk = clk_now;
 
     // Drain the captured writes (CPU order), as offsets into this window, and send the
@@ -20080,16 +20127,19 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
     render.sent_cycles = render.sent_cycles.wrapping_add(d_cycles_u32 as u64);
     let target = render.sent_cycles;
     let processed = std::sync::Arc::clone(&render.processed_cycles);
+    let pcm = std::sync::Arc::clone(&render.pcm);
     // Send the window. If the render thread is gone (shouldn't happen while State is
     // alive), the send errors — return whatever PCM is already buffered.
     let _ = render.tx.send((captured, d_cycles_u32, clock_hz));
+    // Fork: reSID takes 1-2 ms for a frame. The machine is free meanwhile — the pacer
+    // hands its picture over right after the tick, and must not wait for the sound.
+    drop(st);
 
     // Wait (bounded) for the render thread to consume the window we just sent, so this
     // pull returns the PCM for the cycles that elapsed before it (deterministic for a
     // pull-then-read caller). The persistent engine renders continuously, so this is a
     // sub-ms hand-off in practice; cap at ~50 ms so a stalled render thread can't hang
-    // the host. (The State lock is held, but the render thread never touches State, so
-    // there is no deadlock.)
+    // the host.
     if d_cycles_u32 > 0 {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
         while processed.load(std::sync::atomic::Ordering::SeqCst) < target {
@@ -20104,7 +20154,7 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
     // pulls the stream is whole + continuous (the engine is persistent), so there is no
     // seam discontinuity at a drain boundary → no ~60 Hz hum.
     let samples: Vec<i16> = {
-        let mut ring = render.pcm.lock().unwrap();
+        let mut ring = pcm.lock().unwrap();
         ring.drain(..).collect()
     };
 

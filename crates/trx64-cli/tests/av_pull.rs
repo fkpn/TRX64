@@ -83,6 +83,39 @@ fn a_d418_sample_player_is_heard() {
     assert!(swing > 1_000, "and is loud: swing {swing}");
 }
 
+/// Loading a snapshot moves the machine's clock. That is not time that passed: the next
+/// drains must give the audio of the frames run since, not of the minutes the clock jumped
+/// over (which left the sound dead, and each drain waiting, until reSID was through them).
+#[test]
+fn a_snapshot_load_does_not_queue_the_time_it_jumped_over() {
+    let Some(engine) = engine_or_skip() else { return };
+    let snap = std::env::temp_dir().join(format!("trx64_av_pull_{}.c64re", std::process::id()));
+    engine.exec_line("/power on");
+    for _ in 0..500 {
+        engine.pump_frame(19_656);
+    }
+    let r = engine.exec_line(&format!("/dump {}", snap.display()));
+    assert!(r.output.contains("dumped"), "{}", r.output);
+    engine.exec_line("/power off");
+    engine.exec_line("/power on");
+    let state = engine.shared_state();
+    let _ = trx64_daemon::pull_audio_drain(state);
+    // Forward 10 s: the load; then back to 0: a power cycle.
+    for (what, cmds) in [("load", vec![format!("/restore {}", snap.display()), "/run".into()]), ("power cycle", vec!["/power off".into(), "/power on".into()])] {
+        for c in &cmds {
+            engine.exec_line(c);
+        }
+        let mut n = 0;
+        for _ in 0..25 {
+            assert!(engine.pump_frame(19_656) > 0, "{what}: the machine runs");
+            n += trx64_daemon::pull_audio_drain(state).samples.len();
+        }
+        // Half a second, less the one window the jump falls in.
+        assert!((20_000..=23_000).contains(&n), "{what}: 25 frames gave {n} samples");
+    }
+    let _ = std::fs::remove_file(snap);
+}
+
 /// An 8580's volume DAC has almost no DC offset, so the same player is faint on a C64C,
 /// unless the digi boost (VICE's 8580D) feeds EXT IN (fork). Measured: swing 1714
 /// without, 13457 with (the 6581: 11023).
