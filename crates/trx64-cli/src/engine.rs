@@ -840,6 +840,10 @@ Tab completes verbs in all three namespaces + paths for path arguments.
                                           motor spin-up/down and stepper settle time;
                                           Denise's defaults: accel 704, decel 256, 9.0 ms
 
+  Sound:
+  /digiboost on|off                       8580 digi boost (VICE's 8580D): samples played
+                                          through the $D418 volume are heard on an 8580
+
   !-commands (the filesystem — the monitor file shell, re-prefixed):
   !pwd  !cd <dir>  !ls|!dir [dir]  !mkdir <dir>  !rmdir <dir>
   !load \"<f>\" [addr]  !save \"<f>\" <a1> <a2>  !bload \"<f>\" <addr>  !bsave \"<f>\" <a1> <a2>

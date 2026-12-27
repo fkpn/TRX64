@@ -78,6 +78,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     drive_mechanics: bool,
 
+    /// 8580 digi boost (fork, VICE's 8580D): samples played through the $D418 volume are
+    /// heard on an 8580 (`--model c64c`). Live: `/digiboost on|off`.
+    #[arg(long, default_value_t = false)]
+    digi_boost: bool,
+
     /// Set up a speeder in drive 8 from the ROM directory's speeders.toml (fork, P6):
     /// the cable, drive RAM, board, ROMs and cartridge it names, e.g. `profdos-r4`.
     /// Live: `/speeder [8] <preset>|none|list`.
@@ -662,6 +667,12 @@ fn main() {
     if cli.drive_mechanics {
         if let Err(e) = engine.rpc("session/drive_mechanics", serde_json::json!({ "unit": 8, "enabled": true })) {
             eprintln!("--drive-mechanics: {e}");
+            std::process::exit(2);
+        }
+    }
+    if cli.digi_boost {
+        if let Err(e) = engine.rpc("session/sid_digi_boost", serde_json::json!({ "enabled": true })) {
+            eprintln!("--digi-boost: {e}");
             std::process::exit(2);
         }
     }

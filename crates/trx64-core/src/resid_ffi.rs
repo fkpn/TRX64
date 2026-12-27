@@ -55,6 +55,7 @@ extern "C" {
     fn resid_reinit_h(handle: *mut c_void);
     fn resid_set_chip_model_h(handle: *mut c_void, model: c_int);
     fn resid_set_voice_mask_h(handle: *mut c_void, mask: c_int);
+    fn resid_input_h(handle: *mut c_void, sample: c_int);
     fn resid_enable_filter_h(handle: *mut c_void, enable: c_int);
     fn resid_adjust_filter_bias_h(handle: *mut c_void, bias: c_double);
     fn resid_enable_external_filter_h(handle: *mut c_void, enable: c_int);
@@ -127,6 +128,10 @@ pub struct ResidConfig {
     pub passband: f64,
     /// Output gain (VICE `SidResidGain`/100 = 0.97).
     pub gain: f64,
+    /// 8580 "digi boost" (VICE's `SidModel` 8580D, fork): EXT IN mixed in at -32768,
+    /// so samples played through the $D418 volume are heard on an 8580. No effect
+    /// on a 6581, whose volume DAC already carries the DC offset.
+    pub digi_boost: bool,
 }
 
 impl Default for ResidConfig {
@@ -143,6 +148,7 @@ impl Default for ResidConfig {
             voice_mask: 0x07,
             passband: (sample_rate * 90.0) / 200.0,
             gain: 0.97,
+            digi_boost: false,
         }
     }
 }
@@ -201,7 +207,9 @@ impl Resid {
             // pristine-module state → byte-identical to c64re's reference.
             resid_reinit_h(self.handle);
             resid_set_chip_model_h(self.handle, self.cfg.model);
-            resid_set_voice_mask_h(self.handle, self.cfg.voice_mask);
+        }
+        self.apply_digi_boost();
+        unsafe {
             resid_enable_filter_h(self.handle, self.cfg.filter as c_int);
             resid_adjust_filter_bias_h(self.handle, self.cfg.filter_bias);
             resid_enable_external_filter_h(self.handle, self.cfg.external_filter as c_int);
@@ -234,6 +242,26 @@ impl Resid {
                 self.cfg.passband,
                 self.cfg.gain,
             );
+        }
+    }
+
+    /// The voice mask and EXT IN for the configured digi boost, in VICE's order
+    /// (sid/resid.cc: `set_voice_mask(0x0f)` then `input(-32768)` for 8580D).
+    fn apply_digi_boost(&self) {
+        let on = self.cfg.digi_boost && self.cfg.model == MODEL_8580;
+        let mask = if on { self.cfg.voice_mask | 0x08 } else { self.cfg.voice_mask };
+        // SAFETY: plain FFI against our own instance.
+        unsafe {
+            resid_set_voice_mask_h(self.handle, mask);
+            resid_input_h(self.handle, if on { -32768 } else { 0 });
+        }
+    }
+
+    /// Turn the 8580 digi boost on or off, keeping the synthesis state (fork).
+    pub fn set_digi_boost(&mut self, on: bool) {
+        if on != self.cfg.digi_boost {
+            self.cfg.digi_boost = on;
+            self.apply_digi_boost();
         }
     }
 

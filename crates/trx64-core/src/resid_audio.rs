@@ -98,6 +98,11 @@ impl SidAudioEngine {
         self.resid.set_clock_freq(clock_freq);
     }
 
+    /// The 8580 digi boost on or off (fork; no effect on a 6581).
+    pub fn set_digi_boost(&mut self, on: bool) {
+        self.resid.set_digi_boost(on);
+    }
+
     /// The Φ2 clock the engine samples at.
     pub fn clock_freq(&self) -> f64 {
         self.resid.config().clock_freq

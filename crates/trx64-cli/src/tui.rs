@@ -596,6 +596,7 @@ const VM_VERBS: &[&str] = &[
     "help", "quit", "exit",
     // Fork: window and drive verbs.
     "display", "shader", "pad", "speeder", "drivetype", "parallel", "driveram", "driveboard", "fastloader", "rom", "mechanics",
+    "digiboost",
 ];
 
 /// VM verbs whose argument is a path — after `"/<verb> "`, Tab path-completes the last

@@ -145,6 +145,13 @@ void resid_set_voice_mask_h(void* h, int mask) {
 }
 void resid_set_voice_mask(int mask) { resid_set_voice_mask_h(nullptr, mask); }
 
+// EXT IN (fork, P2b): a 16-bit sample on the SID's external input. VICE's 8580
+// "digi boost" sets voice mask bit 3 and feeds -32768 here, so a $D418 volume write
+// moves the output on an 8580 too.
+void resid_input_h(void* h, int sample) {
+  cx(h).sid.input(static_cast<short>(sample));
+}
+
 // Enable/disable the SID filter stage (VICE: enable_filter(filters_enabled)).
 void resid_enable_filter_h(void* h, int enable) {
   cx(h).sid.enable_filter(enable != 0);

@@ -78,7 +78,35 @@ fn audio_drain_path_is_live() {
 #[test]
 fn a_d418_sample_player_is_heard() {
     let Some(engine) = engine_or_skip() else { return };
+    let (per_sec, swing) = d418_square_wave(&engine, &[]);
+    assert!(per_sec > 5_000.0, "the volume square wave comes through: {per_sec:.0} mean crossings/s");
+    assert!(swing > 1_000, "and is loud: swing {swing}");
+}
+
+/// An 8580's volume DAC has almost no DC offset, so the same player is faint on a C64C,
+/// unless the digi boost (VICE's 8580D) feeds EXT IN (fork). Measured: swing 1714
+/// without, 13457 with (the 6581: 11023).
+#[test]
+fn the_8580_digi_boost_makes_d418_samples_heard() {
+    let Some(engine) = engine_or_skip() else { return };
+    let (_, faint) = d418_square_wave(&engine, &["model c64c"]);
+    assert!(faint < 3_000, "an 8580 without the boost is faint: swing {faint}");
+
+    let Some(engine) = engine_or_skip() else { return };
+    let r = engine.exec_line("digiboost on");
+    assert!(r.output.contains("on"), "{}", r.output);
+    let (per_sec, swing) = d418_square_wave(&engine, &["model c64c"]);
+    assert!(per_sec > 5_000.0, "the boosted square wave comes through: {per_sec:.0} mean crossings/s");
+    assert!(swing > 4 * faint, "and is loud: swing {swing} against {faint} without the boost");
+}
+
+/// Boot (after `setup`), run a ~5 kHz $D418 square wave player for a second and return
+/// its mean crossings per second and its swing.
+fn d418_square_wave(engine: &Engine, setup: &[&str]) -> (f64, i16) {
     engine.exec_line("/power on");
+    for cmd in setup {
+        engine.exec_line(cmd);
+    }
     for _ in 0..250 {
         engine.pump_frame(19_656);
     }
@@ -101,6 +129,5 @@ fn a_d418_sample_player_is_heard() {
     let crossings = tail.windows(2).filter(|w| (w[0] as f64 - mean) * (w[1] as f64 - mean) < 0.0).count();
     let per_sec = crossings as f64 * 44_100.0 / tail.len() as f64;
     let swing = tail.iter().max().unwrap() - tail.iter().min().unwrap();
-    assert!(per_sec > 5_000.0, "the volume square wave comes through: {per_sec:.0} mean crossings/s");
-    assert!(swing > 1_000, "and is loud: swing {swing}");
+    (per_sec, swing)
 }

@@ -623,6 +623,9 @@ pub struct State {
     /// write-ring (emu→render) → persistent engine → PCM-ring (render→main). Off by
     /// default → zero cost until the app starts pulling audio. Joined on `State` drop.
     audio_render: Option<AudioRenderThread>,
+    /// Fork, P2b — the 8580 digi boost (VICE's 8580D). Shared with the audio render
+    /// thread, which applies it before each window; WAV export reads it too.
+    sid_digi_boost: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Live A/V PULL-API — persistent, `Send` handles for the FFI SID audio render
@@ -6825,6 +6828,17 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_ram", p, format!("DRIVE {unit} RAM EXPANSION"))
         }
+        // Fork, P2b — `digiboost [on|off]`: the 8580 digi boost.
+        "digiboost" | "digi" => {
+            let mut p = json!({});
+            match rest.first().map(|t| t.to_ascii_lowercase()).as_deref() {
+                None => {}
+                Some("on") => p["enabled"] = json!(true),
+                Some("off") => p["enabled"] = json!(false),
+                Some(_) => return Some(monitor_text(req, "digiboost [on|off] — the 8580 digi boost (samples via $D418)")),
+            }
+            ("session/sid_digi_boost", p, "SID DIGI BOOST".to_string())
+        }
         // Fork — `mechanics [unit] [on|off] [accel N] [decel N] [stepper MS]`: drive mechanics
         // (motor spin-up/down, stepper settle time; Denise's "Emulate mechanics").
         "mechanics" | "mech" => {
@@ -8396,6 +8410,27 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "acceleration": cfg.acceleration,
                 "deceleration": cfg.deceleration,
                 "stepperMs": cfg.stepper_us as f64 / 1000.0,
+            }))
+        }
+
+        // Fork, P2b — the 8580 digi boost (VICE's SID model 8580D): EXT IN fed at -32768, so
+        // samples played through the $D418 volume are heard on an 8580. `enabled` sets it;
+        // without it, a report. Applies to live audio from the next window and to exports.
+        "session/sid_digi_boost" => {
+            use std::sync::atomic::Ordering;
+            let st = state.lock().unwrap();
+            if let Some(v) = req.params.get("enabled") {
+                match v.as_bool() {
+                    Some(b) => st.sid_digi_boost.store(b, Ordering::Relaxed),
+                    None => return Response::err(id, -32602, "session/sid_digi_boost: enabled is true or false"),
+                }
+            }
+            let model = st.session.machine.model();
+            let sid = if model.resid_model() == trx64_core::resid_ffi::MODEL_8580 { "8580" } else { "6581" };
+            Response::ok(id, json!({
+                "digiBoost": if st.sid_digi_boost.load(Ordering::Relaxed) { "on" } else { "off" },
+                "sid": sid,
+                "note": if sid == "8580" { "" } else { "no effect on a 6581 (the audio engine's SID follows the model it started with)" },
             }))
         }
 
@@ -16228,7 +16263,10 @@ fn export_session_audio(
     let cycles_per_sec = st.session.machine.timing().cpu_hz as f64;
     let sample_rate: u32 = 44100;
 
-    let mut engine = SidAudioEngine::new(ResidConfig::for_model(st.session.machine.model()));
+    let mut engine = SidAudioEngine::new(ResidConfig {
+        digi_boost: st.sid_digi_boost.load(std::sync::atomic::Ordering::Relaxed),
+        ..ResidConfig::for_model(st.session.machine.model())
+    });
     // The Send write-trace hook captures only (addr,value) bytes (the engine stays
     // on this thread). Drained into the engine per slice, exactly like streaming.rs.
     let writes: SidWrites = Arc::new(Mutex::new(Vec::new()));
@@ -19733,6 +19771,7 @@ pub fn build_state(mut session: Session, run_from_start: bool) -> State {
         stream_broke_on_jam: false,
         force_present_frame: false,
         audio_render: None,
+        sid_digi_boost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     // Spec 863 — the ring's window is seconds; at another model's frame rate that is
     // another number of anchors.
@@ -19903,6 +19942,7 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
         }
         let last_clk = st.session.machine.c64_core.clk;
         let resid_cfg = ResidConfig::for_model(st.session.machine.model());
+        let digi_boost = Arc::clone(&st.sid_digi_boost);
 
         // Write-ring (emu→render) + PCM ring (render→main) + stop flag + progress.
         let (tx, rx) = std::sync::mpsc::channel::<AudioWindow>();
@@ -19949,6 +19989,8 @@ pub fn pull_audio_drain(state: &SharedState) -> AudioDrainData {
                         Ok((window_writes, d_cycles, clock_hz)) => {
                             // Spec 863 — a model switch moved the clock: re-sample.
                             engine.set_clock_freq(clock_hz as f64);
+                            // Fork — `/digiboost` applies from the next window on.
+                            engine.set_digi_boost(digi_boost.load(std::sync::atomic::Ordering::Relaxed));
                             // Drain THIS window on the PERSISTENT engine: each write
                             // (CPU order) lands at its own cycle (fork, P2b), then the
                             // window's remaining cycles → PCM.
@@ -20497,6 +20539,7 @@ mod batch1_tests {
             stream_broke_on_jam: false,
             force_present_frame: false,
             audio_render: None,
+            sid_digi_boost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }))
     }
 
