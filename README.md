@@ -81,6 +81,7 @@ Nothing that worked stops working in a patch.
   With `profile: "sd2iec"` it behaves on the wire like an SD2IEC, and opens D64/D81 images.
 - **Expansion port** — REU (1700/1764/1750, oversized to 16 MB), GeoRAM, and the Ultimate
   Command Interface. Devices, not cartridges: several at once, and a host can lend its own RAM.
+  On the Ultimate the REU answers at `$DF00-$DF1F` only, leaving `$DF20-$DFFF` to the sampler.
 - **Machines** — `trx64-daemon --machine c64|u64|128`. `u64` is the Ultimate 64 / Elite II /
   C64 Ultimate: the turbo registers, and a CPU that really runs — at the speeds measured on a C64
   Ultimate (the menu's 48 and 64 MHz run 47× and 63× PHI2), with `$D031` bit 7 turning the badline
@@ -96,6 +97,14 @@ Nothing that worked stops working in a patch.
   write to a colour register (`$D020`-`$D02E`) leaves a light-grey dot on the beam, even when it
   writes the value the register already holds. The first-revision rows need KERNAL rev1/rev2,
   which TRX64 does not have; they are listed and refused by name.
+- **Kawari VIC-II** — `--kawari`, or `kawari on|off` at the next frame: the VIC-II replacement
+  in full, as the large board with every feature. 64 KiB video RAM with its ports, copy, fill,
+  DMA and blitter, the math unit, the hires modes (80 columns, 640×200, 640×200×4, 320×200×16,
+  160×200×16), enhanced multicolour chars and sprites, an RGB palette applied per pixel, the
+  6502 co-processor, the settings EEPROM and the 2 MiB flash (kept in `~/.trx64/kawari/`
+  unless bound). Locked, it is the stock VIC-II. While it is on the picture is RGB and
+  768 pixels wide. Dumps, the rewind ring and the VIC tools carry it, and the monitor debugs
+  the co-processor like the C64 CPU (`device coproc`).
 - **Shared sessions** — one machine, several clients, human and agent at once.
 - **Snapshots** — `.c64re` full machine, `.c64rering` the reverse-debug buffers.
 

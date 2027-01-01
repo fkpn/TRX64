@@ -1064,8 +1064,9 @@ pub fn restore_vic(m: &mut Machine, s: &VicSnapshot) -> Result<(), String> {
             v.dbuf[line * FB_W + i] = b as u8;
         }
         // Re-assert the VIC IRQ line from the restored irq_status ∧ enable mask
-        // (vicii-snapshot.ts:215 vicii_irq_set_line()).
-        v.irq_line = (v.irq_status & v.regs[0x1a] & 0x0f) != 0;
+        // (vicii-snapshot.ts:215 vicii_irq_set_line()). Bit 4 is Kawari's IDMA/EDMA
+        // (spec 927); a stock VIC never sets it.
+        v.irq_line = (v.irq_status & v.regs[0x1a] & 0x1f) != 0;
     }
     m.vic.c64re_draw_cycle_restore(&s.draw_cycle);
     // `.c64re`/ring restore: the full 64K RAM blob already restored `mem[$D800]` (the
@@ -1290,11 +1291,109 @@ pub struct CartStateSnapshot {
     /// command state, `easyflashRam` the IO2 RAM). Absent for every other cartridge.
     #[serde(rename = "ef3State", default, skip_serializing_if = "Option::is_none")]
     pub ef3_state: Option<Ef3StateSnapshot>,
+    /// GMod4: the banks of both contexts, the serial lines and the serial flash's command
+    /// state. Absent for every other cartridge, and in a checkpoint that predates it.
+    #[serde(rename = "gmod4State", default, skip_serializing_if = "Option::is_none")]
+    pub gmod4_state: Option<Gmod4StateSnapshot>,
     /// A freezer cartridge (Action Replay): registers, lines, /NMI, the pending freeze and
     /// the cartridge RAM. Absent for every other cartridge, and in a checkpoint that
     /// predates it — which then restores the bank and register only.
     #[serde(rename = "freezerState", default, skip_serializing_if = "Option::is_none")]
     pub freezer_state: Option<FreezerStateSnapshot>,
+}
+
+/// A GMod4's continuation (`cart::Gmod4CartState` + `spi_flash::SpiFlashSnapState`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gmod4StateSnapshot {
+    pub context: u8,
+    pub rom8000_bank_a: u8,
+    pub roma000_bank_a: u8,
+    pub rom8000_bank_b: u8,
+    pub roma000_bank_b: u8,
+    pub spi_cs: u8,
+    pub spi_data_in: u8,
+    pub spi_clock: u8,
+    pub flash: SpiFlashStateSnapshot,
+}
+
+/// The serial flash's command state. The contents ride in `cartFlash`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpiFlashStateSnapshot {
+    pub cs: u8,
+    pub clock: u8,
+    pub data_in: u8,
+    pub data_out: u8,
+    pub input_shiftreg: u32,
+    pub input_count: u32,
+    pub output_shiftreg: u32,
+    pub output_count: u32,
+    pub command: u32,
+    pub addr: u32,
+    pub write_enable: u8,
+    pub ready_busy: u8,
+    pub dirty: bool,
+}
+
+fn gmod4_to_json(f: &FlashCartState) -> Option<Gmod4StateSnapshot> {
+    let (g, s) = (f.gmod4?, f.spi?);
+    Some(Gmod4StateSnapshot {
+        context: g.context,
+        rom8000_bank_a: g.rom8000_bank_a,
+        roma000_bank_a: g.roma000_bank_a,
+        rom8000_bank_b: g.rom8000_bank_b,
+        roma000_bank_b: g.roma000_bank_b,
+        spi_cs: g.spi_cs,
+        spi_data_in: g.spi_data_in,
+        spi_clock: g.spi_clock,
+        flash: SpiFlashStateSnapshot {
+            cs: s.cs,
+            clock: s.clock,
+            data_in: s.data_in,
+            data_out: s.data_out,
+            input_shiftreg: s.input_shiftreg,
+            input_count: s.input_count,
+            output_shiftreg: s.output_shiftreg,
+            output_count: s.output_count,
+            command: s.command,
+            addr: s.addr,
+            write_enable: s.write_enable_status,
+            ready_busy: s.ready_busy_status,
+            dirty: s.dirty,
+        },
+    })
+}
+
+fn gmod4_from_json(g: &Gmod4StateSnapshot) -> (crate::cart::Gmod4CartState, crate::spi_flash::SpiFlashSnapState) {
+    let s = &g.flash;
+    (
+        crate::cart::Gmod4CartState {
+            context: g.context,
+            rom8000_bank_a: g.rom8000_bank_a,
+            roma000_bank_a: g.roma000_bank_a,
+            rom8000_bank_b: g.rom8000_bank_b,
+            roma000_bank_b: g.roma000_bank_b,
+            spi_cs: g.spi_cs,
+            spi_data_in: g.spi_data_in,
+            spi_clock: g.spi_clock,
+        },
+        crate::spi_flash::SpiFlashSnapState {
+            cs: s.cs,
+            clock: s.clock,
+            data_in: s.data_in,
+            data_out: s.data_out,
+            input_shiftreg: s.input_shiftreg,
+            input_count: s.input_count,
+            output_shiftreg: s.output_shiftreg,
+            output_count: s.output_count,
+            command: s.command,
+            addr: s.addr,
+            write_enable_status: s.write_enable,
+            ready_busy_status: s.ready_busy,
+            dirty: s.dirty,
+        },
+    )
 }
 
 /// A freezer cartridge's continuation (`cart::FreezerCartState`). The RAM is a `$ta`
@@ -1519,6 +1618,7 @@ pub fn capture_cart_state(cart: &dyn CartMapper) -> CartStateSnapshot {
         flash_hi_state: hi,
         eeprom_state: eeprom,
         ef3_state: ef3,
+        gmod4_state: st.flash.as_ref().and_then(gmod4_to_json),
         freezer_state: st.freezer.as_ref().map(freezer_to_json),
     }
 }
@@ -1534,13 +1634,16 @@ pub fn restore_cart_state(cart: &mut Box<dyn CartMapper>, s: &CartStateSnapshot)
         || s.eeprom_state.is_some()
         || s.easyflash_ram.is_some()
         || s.easyflash_jumper.is_some()
-        || s.ef3_state.is_some();
+        || s.ef3_state.is_some()
+        || s.gmod4_state.is_some();
+    let (gmod4, spi) = s.gmod4_state.as_ref().map(gmod4_from_json).unzip();
     let flash = if has_flash {
         Some(FlashCartState {
             flash_lo: s.flash_lo_state.as_ref().map(flash_state_from_json),
             flash_hi: s.flash_hi_state.as_ref().map(flash_state_from_json),
             eeprom: s.eeprom_state.as_ref().map(eeprom_state_from_json),
-            spi: None,
+            spi,
+            gmod4,
             ef3: s.ef3_state.as_ref().map(ef3_from_json),
             easyflash_jumper: s.easyflash_jumper.unwrap_or(0) as u8,
             easyflash_ram: s
@@ -1616,6 +1719,9 @@ pub fn restore_ram_ta(m: &mut Machine, node: &serde_json::Value) -> bool {
 pub struct CaptureOpts {
     pub omit_framebuffer: bool,
     pub omit_expansion_ram: bool,
+    /// Spec 927 — leave `kawariFlash` null: the caller hands the 2 MiB image to the ring
+    /// raw (`capture_with_blobs`) instead of through base64.
+    pub kawari_flash_raw: bool,
 }
 
 pub fn capture_runtime_checkpoint(
@@ -1666,7 +1772,7 @@ pub fn capture_runtime_checkpoint_opts(
         drive_disk_image,
         cart_bytes,
         cart_flash,
-        CaptureOpts { omit_framebuffer, omit_expansion_ram: false },
+        CaptureOpts { omit_framebuffer, ..CaptureOpts::default() },
     )
 }
 
@@ -1741,6 +1847,15 @@ pub fn capture_runtime_checkpoint_with(
         "media": { "diskPath": disk_path, "imageFormat": image_format },
         "audio": serde_json::Value::Null,
     });
+    // The type of a cartridge that was attached from a raw `.bin`: the bytes do not say it.
+    // Only for a `.bin`, so every checkpoint of a `.crt` is the one it was.
+    if let (Some(bytes), Some(c)) = (cart_bytes, m.cartridge.as_ref()) {
+        if !crate::cart::is_crt(bytes) {
+            if let Some(name) = crate::cart::cart_type_name(c.mapper_type()) {
+                tree["cartType"] = json!(name);
+            }
+        }
+    }
     // Spec 876 D6 — the POT lines: what is set on each port, the latch and the boundary
     // it reflects. Omitted while nothing is set and the latch reads open, so every
     // checkpoint of a machine without POT input is the one it was. The `paddles` node
@@ -1759,6 +1874,18 @@ pub fn capture_runtime_checkpoint_with(
     // `u64` profile, so every checkpoint of any other machine is the one it was.
     if let Some(node) = turbo_node(m) {
         tree["turbo"] = node;
+    }
+    // Spec 927 — Kawari, only when it is on: its registers, engines and the 64 KiB VRAM
+    // (a raw slot of the checkpoint ring), and the 2 MiB flash image as `kawariFlash`, a
+    // pooled blob like `cartFlash` (the ring stores each distinct image once).
+    if let Some(k) = m.kawari.as_deref() {
+        let mut node = crate::kawari::capture_node(k);
+        // B2 — the picture state, and the RGB frames unless the capture leaves frames out.
+        crate::kawari::capture_video(&mut node, &m.vic, omit_framebuffer);
+        tree["kawari"] = node;
+        if !opts.kawari_flash_raw {
+            tree["kawariFlash"] = ta_u8(k.flash_image());
+        }
     }
     // Spec 871 — drive position B. Omitted while B is as a machine is built (off, no
     // disk, stock part), so every checkpoint of a one-drive machine is the one it was.
@@ -2364,6 +2491,23 @@ pub fn restore_runtime_checkpoint(
     restore_vic_provenance(m, cp.get("vicProvenance"));
     restore_turbo(m, cp.get("turbo"))?;
     restore_glue(m, cp.get("glue"));
+    // Spec 927 — a checkpoint without the node is a machine with Kawari off. The flash
+    // image rides beside the node (`kawariFlash`); a checkpoint written before it did
+    // keeps the machine's own (kawari/checkpoint.rs).
+    m.kawari = match cp.get("kawari") {
+        Some(n) if !n.is_null() => {
+            let mut k = crate::kawari::restore_node(n)?;
+            match cp.get("kawariFlash").and_then(ta_u8_decode).filter(|f| !f.is_empty()) {
+                Some(img) => crate::kawari::restore_flash(&mut k, &img, m.kawari.as_deref()),
+                None => crate::kawari::carry_flash(&mut k, m.kawari.as_deref()),
+            }
+            crate::kawari::restore_video(n, &mut m.vic)?;
+            crate::kawari::carry_debug(&mut k, m.kawari.as_deref_mut());
+            Some(Box::new(k))
+        }
+        _ => None,
+    };
+    m.kawari_attach();
 
     // Spec 868 §9 — the turbo divider is adopted at a PHI2 EDGE now, not at the next
     // instruction boundary, so a restored machine that only learns its speed from
@@ -2502,11 +2646,15 @@ pub fn restore_runtime_checkpoint(
     // empty-name fallback (parse_crt name handling).
     match cp.get("cartBytes").and_then(ta_u8_decode) {
         Some(cart_bytes) if !cart_bytes.is_empty() => {
-            // A raw `.bin` carries no type in-band. A freezer cartridge's continuation does
-            // name one: the bytes are an Action Replay's and only that reads them right.
+            // A raw `.bin` carries no type in-band: `cartType` names it. A checkpoint from
+            // before that field has a name only for a freezer cartridge, by its continuation:
+            // the bytes are an Action Replay's and only that reads them right.
             let freezer_bin = !crate::cart::is_crt(&cart_bytes)
                 && cp.get("cartState").is_some_and(|cs| cs.get("freezerState").is_some_and(|f| !f.is_null()));
-            let ty = if freezer_bin {
+            let named = cp.get("cartType").and_then(|v| v.as_str());
+            let ty = if let Some(name) = named {
+                crate::cart::resolve_cart_type(name).map_err(|e| format!("restore cart: {e}"))?
+            } else if freezer_bin {
                 crate::cart::CartType::Forced(crate::cart::MapperType::ActionReplay)
             } else {
                 crate::cart::CartType::Auto

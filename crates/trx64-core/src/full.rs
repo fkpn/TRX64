@@ -7,7 +7,7 @@
 //! oracle's `HeadlessMemoryBus` (memory-bus.ts) + `integrated-session.ts` run loop:
 //!
 //!   * PLA banking via the $00/$01 CPU port (LORAM/HIRAM/CHAREN) and the cartridge's
-//!     GAME/EXROM lines. 32-entry memconfig table (`build_memconfig_table`),
+//!     GAME/EXROM lines. memconfig table (`build_memconfig_table`),
 //!     selected each $00/$01 write and each line change. RAM $0000-$9FFF, BASIC $A000-$BFFF, IO/char $D000-$DFFF,
 //!     KERNAL $E000-$FFFF — per the live config.
 //!   * IO routing: VIC $D000-$D3FF, SID $D400-$D7FF (register shadow), colorRAM
@@ -65,7 +65,8 @@ pub struct MemConfig {
     pub bank_a: BankA,
     /// $E000-$FFFF: RAM / KERNAL / cart ROMH (ultimax).
     pub bank_e: BankE,
-    /// $A000-$BFFF maps BASIC ROM (= bank_a == Basic).
+    /// $A000-$BFFF maps BASIC ROM (= bank_a == Basic; with `bank_a == CartHi` it is what
+    /// shows where a fake-ultimax cartridge declines the window).
     pub basic: bool,
     /// $E000-$FFFF maps KERNAL ROM (= bank_e == Kernal).
     pub kernal: bool,
@@ -78,12 +79,24 @@ pub struct MemConfig {
     pub ultimax: bool,
 }
 
-/// Build the 32-entry memconfig table, the PLA as VICE's c64meminit.c maps it.
+/// Where the maps of a fake-ultimax cartridge start in the memconfig table: 8 entries,
+/// indexed by the port bits alone.
+pub const FAKE_ULTIMAX_MAPS: usize = 32;
+/// Entries of the memconfig table.
+pub const MEMCONFIGS: usize = FAKE_ULTIMAX_MAPS + 8;
+
+/// Build the memconfig table. Entries 0-31 are the PLA as VICE's c64meminit.c maps it.
 /// Index = LORAM|HIRAM<<1|CHAREN<<2|EXROM<<3|GAME<<4. The cart windows (cart_lo /
 /// cart_hi / cart_hi_ultimax) are set per ultimax / 16K-cart rules; the no-cart
 /// path (EXROM=GAME=1 ⇒ idx 0x18-0x1f, never ultimax, never cart) is the stock
 /// table.
-pub fn build_memconfig_table() -> [MemConfig; 32] {
+///
+/// Entries 32-39 are for a cartridge that holds the ULTIMAX lines only to get first refusal
+/// on its ROM windows (`CartMapper::fake_ultimax`, GMod4): the no-cart map of the same port
+/// bits with the three cartridge windows over it. The windows the cartridge does not drive
+/// stay as they are without it, and one it declines falls back to what `basic` and the port
+/// say (VICE `mem_read_without_ultimax`).
+pub fn build_memconfig_table() -> [MemConfig; MEMCONFIGS] {
     let mut table = [MemConfig {
         bank8: Bank8::Ram,
         bank_a: BankA::Ram,
@@ -93,8 +106,8 @@ pub fn build_memconfig_table() -> [MemConfig; 32] {
         io: false,
         char_rom: false,
         ultimax: false,
-    }; 32];
-    for (idx, entry) in table.iter_mut().enumerate() {
+    }; MEMCONFIGS];
+    for (idx, entry) in table.iter_mut().take(FAKE_ULTIMAX_MAPS).enumerate() {
         let loram = idx & 0x01 != 0;
         let hiram = idx & 0x02 != 0;
         let charen = idx & 0x04 != 0;
@@ -157,6 +170,15 @@ pub fn build_memconfig_table() -> [MemConfig; 32] {
             ultimax,
         };
     }
+    for port in 0..8 {
+        table[FAKE_ULTIMAX_MAPS + port] = MemConfig {
+            bank8: Bank8::CartLo,
+            bank_a: BankA::CartHi,
+            bank_e: BankE::CartHiUltimax,
+            kernal: false, // the cartridge is asked first
+            ..table[port | 0x18]
+        };
+    }
     table
 }
 
@@ -203,7 +225,7 @@ pub struct FullBus<'a> {
     pub pot: &'a mut crate::pot::PotLines,
     /// Live memconfig (selected by $00/$01 writes).
     pub config: MemConfig,
-    pub memconfig_table: &'a [MemConfig; 32],
+    pub memconfig_table: &'a [MemConfig; MEMCONFIGS],
     /// CPU-port latches.
     pub port_dir: u8,
     pub port_data: u8,
@@ -305,6 +327,10 @@ pub struct FullBus<'a> {
     /// one sync. (An IRQ acknowledge no longer depends on it: the core samples the lines
     /// at every turbo CPU cycle.)
     pub io_touched: bool,
+    /// Spec 927 — the machine's Kawari, `None` with Kawari off. The VIC's register window
+    /// goes through `kawari::io_read` / `io_write`, and each VIC tick is followed by
+    /// Kawari's cycle ([`FullBus::kawari_cycle`]).
+    pub kawari: Option<&'a mut crate::kawari::Kawari>,
 }
 
 /// The ROMH the VIC fetches through under a REAL ultimax board, or `None` for every
@@ -364,6 +390,7 @@ impl<'a> FullBus<'a> {
         };
         // ts:869 — idx = LORAM | HIRAM<<1 | CHAREN<<2 | EXROM<<3 | GAME<<4.
         let idx = (loram | (hiram << 1) | (charen << 2) | (exrom << 3) | (game << 4)) & 0x1f;
+        let idx = if self.cart_fake_ultimax() { FAKE_ULTIMAX_MAPS | port } else { idx };
         self.config = self.memconfig_table[idx];
     }
 
@@ -558,22 +585,14 @@ impl<'a> FullBus<'a> {
         self.io_touched = true;
         match addr {
             0xd000..=0xd3ff => {
-                // Spec 851 — the U64's SuperCPU detection sits at a full address.
-                if let Some(v) = self.vic.u64_extra_read(addr) {
-                    return v;
-                }
-                // $D01E (sprite-sprite) / $D01F (sprite-background) collision
-                // registers (mirrored every $40): compute the live collision
-                // latches from the current frozen state, fire the collision IRQ on
-                // the 0→nonzero edge, then read-clear (read_reg_mut). Every other
-                // VIC register is an ordinary register read.
-                match (addr as u8) & 0x3f {
-                    0x1e | 0x1f => {
-                        self.recompute_collisions();
-                        self.vic.read_reg_mut(addr as u8)
-                    }
-                    _ => self.vic.read_reg(addr as u8),
-                }
+                // $D01E/$D01F return the latches the per-cycle draw has filled up to
+                // this beam position (`vic_draw::draw_sprites`), then read-clear
+                // (read_reg_mut, in `kawari::io_read`'s legacy path).
+                //
+                // Spec 927 — the one decode of the VIC window: Kawari while unlocked,
+                // else the VIC with the speed profile in front (Spec 851's SuperCPU
+                // detection at a full address among it).
+                crate::kawari::io_read(self.vic, self.kawari.as_deref_mut(), addr)
             }
             0xd400..=0xd7ff => {
                 // SID: 32-byte register mirror every $20.
@@ -718,35 +737,6 @@ impl<'a> FullBus<'a> {
         bank.wrapping_mul(0x4000)
     }
 
-    /// Recompute the $D01E/$D01F collision latches from the current frozen state
-    /// and merge them into the VIC (firing the collision IRQ on the 0→nonzero
-    /// edge). Called when the CPU reads $D01E/$D01F so a polled collision register
-    /// reflects the rendered sprite/graphics overlap of the current frame.
-    ///
-    /// The masks are produced by the static pixel renderer (`render_collisions`),
-    /// the same source the screenshot pipeline uses, so the collision bits are
-    /// pixel-consistent with the displayed frame. `apply_collisions` ports the
-    /// VICE edge-trigger (vicii-cycle.c:407-433) verbatim.
-    fn recompute_collisions(&mut self) {
-        // Colour RAM low nibbles live in the I/O shadow at $D800-$DBFF.
-        let mut color_ram = [0u8; 0x0400];
-        for (i, c) in color_ram.iter_mut().enumerate() {
-            *c = self.io[0x0800 + i] & 0x0f;
-        }
-        let bank_base = self.vic_bank_base();
-
-        let inp = crate::render::RenderInput {
-            regs: &self.vic.regs,
-            ram: self.ram,
-            char_rom: self.char_rom,
-            color_ram: &color_ram,
-            bank_base,
-            model: self.vic.model(),
-        };
-        let (ss, sb) = crate::render::render_collisions(&inp);
-        self.vic.apply_collisions(ss, sb);
-    }
-
     /// I/O write dispatch ($D000-$DFFF, IO config).
     #[inline]
     pub(crate) fn io_write(&mut self, addr: u16, value: u8) {
@@ -755,15 +745,11 @@ impl<'a> FullBus<'a> {
         self.io[(addr as usize) - 0xd000] = value;
         match addr {
             0xd000..=0xd3ff => {
-                // The Ultimate's SuperCPU speed switches at `$D07A`/`$D07B` take the store
-                // before the VIC, which has nothing there.
-                if !self.vic.u64_extra_write(addr) {
-                    if self.access_kind == crate::expansion::AccessKind::Host {
-                        self.vic.poke_reg(addr as u8, value)
-                    } else {
-                        self.vic.write_reg(addr as u8, value)
-                    }
-                }
+                // Spec 927 — Kawari while unlocked; else the Ultimate's SuperCPU speed
+                // switches at `$D07A`/`$D07B` take the store before the VIC, which has
+                // nothing there (`kawari::io_write`).
+                let host = self.access_kind == crate::expansion::AccessKind::Host;
+                crate::kawari::io_write(self.vic, self.kawari.as_deref_mut(), addr, value, host);
             }
             0xd400..=0xd7ff => {
                 let (chip, reg) = match crate::sid::resolve_sid(self.sid_map, addr) {
@@ -895,18 +881,48 @@ impl<'a> FullBus<'a> {
 }
 
 impl<'a> FullBus<'a> {
+    /// Spec 927 — Kawari's cycle after a VIC tick (`Kawari::cycle`). One `Option` test on
+    /// a stock machine.
+    #[inline]
+    pub(crate) fn kawari_cycle(&mut self) {
+        if let Some(k) = self.kawari.as_deref_mut() {
+            k.cycle(self.vic, self.ram);
+        }
+    }
+
     /// `check_ba_before_read` over `steal_cycles_g::<REC>` (Spec 859).
     pub(crate) fn check_ba_g<const REC: bool>(&mut self) -> u32 {
         let vbank = self.vic_bank_base();
         let romh = vic_romh_window(self.config.ultimax, self.cartridge.as_deref());
-        let view = crate::vic::VicMemView {
-            ram: self.ram,
-            char_rom: Some(self.char_rom),
-            color_ram: &self.io[0x0800..0x0c00],
-            vbank,
-            romh,
+        let stolen = if let Some(k) = self.kawari.as_deref_mut() {
+            // Spec 927 — Kawari's cycle beside each stolen VIC cycle.
+            let ram: &mut [u8; 0x10000] = &mut *self.ram;
+            let char_rom: &[u8; 0x1000] = self.char_rom;
+            let color_ram = &self.io[0x0800..0x0c00];
+            self.vic.steal_loop(|v| {
+                let view = crate::vic::VicMemView {
+                    ram: &*ram,
+                    char_rom: Some(char_rom),
+                    color_ram,
+                    vbank,
+                    romh,
+                    kawari: Some(&*k),
+                };
+                let ba = v.tick_g::<REC>(&view);
+                k.cycle(v, ram);
+                ba
+            })
+        } else {
+            let view = crate::vic::VicMemView {
+                ram: self.ram,
+                char_rom: Some(self.char_rom),
+                color_ram: &self.io[0x0800..0x0c00],
+                vbank,
+                romh,
+                kawari: None,
+            };
+            self.vic.steal_cycles_g::<REC>(&view)
         };
-        let stolen = self.vic.steal_cycles_g::<REC>(&view);
         if stolen != 0 {
             self.clk = self.clk.wrapping_add(stolen as u64);
             self.cia1.clk = self.clk;
@@ -1225,7 +1241,12 @@ impl<'a> Bus for FullBus<'a> {
                     if let Some(v) = self.cart_read(addr) {
                         return v;
                     }
-                    self.ram[addr as usize]
+                    if self.config.basic {
+                        // Only a fake-ultimax cartridge that declined the window.
+                        self.basic_rom[(addr as usize) - 0xa000]
+                    } else {
+                        self.ram[addr as usize]
+                    }
                 } else if self.config.basic {
                     self.basic_rom[(addr as usize) - 0xa000]
                 } else if self.config.ultimax {
@@ -1236,11 +1257,7 @@ impl<'a> Bus for FullBus<'a> {
             }
             // $C000-$CFFF — ts:390-401: ultimax ⇒ open bus; else RAM.
             0xc000..=0xcfff => {
-                // Real ultimax leaves this window open. A fake-ultimax cartridge holds
-                // ULTIMAX only to get first refusal on the windows it DOES drive, and
-                // never drives this one — so it must read as if ultimax were not set
-                // (VICE: mem_read_without_ultimax).
-                if self.config.ultimax && !self.cart_fake_ultimax() {
+                if self.config.ultimax {
                     self.open_bus()
                 } else {
                     self.ram[addr as usize]
@@ -1389,8 +1406,10 @@ impl<'a> Bus for FullBus<'a> {
             color_ram: &self.io[0x0800..0x0c00],
             vbank,
             romh,
+            kawari: self.kawari.as_deref(),
         };
         self.vic.tick(&view);
+        self.kawari_cycle();
         self.clk = self.clk.wrapping_add(1);
         self.cia1.clk = self.clk;
         self.cia2.clk = self.clk;
@@ -1462,7 +1481,7 @@ mod joystick_gate_tests {
         sid: &'a mut Sid6581,
         sid_trace: &'a mut crate::sid::SidTrace,
         sid_host: &'a mut crate::sid::SidHostAccess,
-        mct: &'a [MemConfig; 32],
+        mct: &'a [MemConfig; MEMCONFIGS],
         drive: &'a mut crate::drive::Drive1541,
         drive_b: &'a mut crate::drive::Drive1541,
         iec: &'a mut crate::iec::IecCore,
@@ -1521,6 +1540,7 @@ mod joystick_gate_tests {
             host_lines: crate::expansion::PortLines::default(),
             port_active: false,
             io_touched: false,
+            kawari: None,
         }
     }
 
@@ -1764,8 +1784,10 @@ impl<'a> crate::reu::DmaBus for FullBus<'a> {
             color_ram: &self.io[0x0800..0x0c00],
             vbank,
             romh,
+            kawari: self.kawari.as_deref(),
         };
         self.vic.tick(&view);
+        self.kawari_cycle();
         self.cia1.clk = self.clk;
         self.cia2.clk = self.clk;
     }

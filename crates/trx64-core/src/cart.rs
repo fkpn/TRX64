@@ -63,10 +63,14 @@ pub enum MapperType {
     /// Protovision TwoMegabyter (hw 89, shared id) — 2 MiB MX29F016 flash, 128 banks of
     /// 16 KiB (ROML + ROMH), a bank register at $DE00 and a mode register at $DE02.
     TwoMegabyter,
-    /// CARTRIDGE_GMOD4 (hw 91, shared id) — 8 MiB SPI flash, dual banking contexts, three
-    /// independently disableable ROM windows. The first cartridge here that is a
-    /// *serial*-flash family (`spi_flash`), not a parallel one (`flash040`).
+    /// GMod4, first hardware generation (hw 91, CRT revision 0; shared id) — 4/8/16 MiB SPI
+    /// flash, one set of bank registers, three independently disableable ROM windows. The
+    /// first cartridge here that is a *serial*-flash family (`spi_flash`), not a parallel
+    /// one (`flash040`).
     Gmod4,
+    /// GMod4, the 2026 hardware (hw 91, CRT revision 1) — 8 MiB, dual banking contexts,
+    /// other register addresses. Software for one generation does not run on the other.
+    Gmod4Rev1,
     /// CARTRIDGE_EASYFLASH3 (hw 90, shared id) — skoe's EasyFlash 3: one 8 MB MX29LV640EB,
     /// eight slots of 64 banks, three buttons. See `ef3.rs`.
     EasyFlash3,
@@ -233,11 +237,27 @@ pub struct FlashCartState {
     /// GMod4: the serial-flash command FSM. The image itself rides
     /// in the separate writable image, as with the parallel-flash families.
     pub spi: Option<crate::spi_flash::SpiFlashSnapState>,
+    /// GMod4: the bank registers of both contexts and the serial lines.
+    pub gmod4: Option<Gmod4CartState>,
     pub easyflash_jumper: u8,
     pub easyflash_ram: Vec<u8>, // 256 bytes IO2 RAM
     /// EasyFlash 3: slot, `$DE02`, boot flag, mode enables — everything the CPLD holds
     /// beside the flash and the IO2 RAM. The chip is `flash_lo`.
     pub ef3: Option<crate::ef3::Ef3State>,
+}
+
+/// What a GMod4 holds beside its CONTROL register and the flash chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gmod4CartState {
+    /// The live bank context: 0 = A, 1 = B.
+    pub context: u8,
+    pub rom8000_bank_a: u8,
+    pub roma000_bank_a: u8,
+    pub rom8000_bank_b: u8,
+    pub roma000_bank_b: u8,
+    pub spi_cs: u8,
+    pub spi_data_in: u8,
+    pub spi_clock: u8,
 }
 
 // ── Spec 785 C1 — the cartridge READ-SET ─────────────────────────────────────
@@ -512,7 +532,7 @@ pub trait CartMapper: Send {
     /// and families without a writable port return `false` (default) and stay
     /// reject-on-dirty. (= the TS `persistsWritableState?(): boolean`,
     /// cartridge.ts:67; the writable families EasyFlash/Megabyter/TwoMegabyter/
-    /// Gmod2/C64MegaCart and EasyFlash 3 return true.)
+    /// Gmod2/C64MegaCart, EasyFlash 3 and GMod4 return true.)
     fn persists_writable_state(&self) -> bool {
         false
     }
@@ -726,6 +746,7 @@ fn normalize_bank_data(data: &[u8]) -> [u8; 0x2000] {
 /// flash/serial type maps to `Unsupported`.
 fn infer_mapper_type(
     hardware_type: u16,
+    revision: u8,
     exrom: u8,
     game: u8,
     profiles: &std::collections::BTreeSet<u8>,
@@ -758,10 +779,16 @@ fn infer_mapper_type(
         // CARTRIDGE_GMOD4 — unofficial: VICE has not merged a GMod4 (patch #368), and the
         // number in that patch has been 83, 84, 85, 87 and 88. 83-87 are other
         // cartridges in VICE 3.11 and 88 is the C64MegaCart below.
-        91 => Some(MapperType::Gmod4),
+        // The CRT revision tells the two hardware generations apart (`cartconv -s 1`).
+        91 => match revision {
+            0 => Some(MapperType::Gmod4),
+            1 => Some(MapperType::Gmod4Rev1),
+            _ => None,
+        },
         // The GMod4 number here before 91. VICE 3.11 gives 87 to Magic Desk Plus, which has
         // EXROM 0 / GAME 1 in the header; only the GMod4 lines are read as a GMod4.
-        87 if exrom == 1 && game == 0 => Some(MapperType::Gmod4),
+        // Those images were made for the only layout there was here then, the 2026 one.
+        87 if exrom == 1 && game == 0 => Some(MapperType::Gmod4Rev1),
         // Shared with TRX64-Ultimate, TRX_CRT_cli and C64RE: 88 C64MegaCart,
         // 89 TwoMegabyter, 90 EasyFlash3, 91 GMod4.
         89 => Some(MapperType::TwoMegabyter),
@@ -830,7 +857,7 @@ impl std::fmt::Display for CrtError {
                 write!(
                     f,
                     "Unknown cart type '{s}'. Valid: a VICE numeric id (1, 5, 19, 32, 60, 85, 86, -2, -3, -6, 0), the shared ids 88 (C64MegaCart), 89 (TwoMegabyter), 90 (EasyFlash 3) and 91 (GMod4), the TRX64 id 232, \
-                     or a mnemonic (ar/action-replay, ef/easyflash, ef3/easyflash3, efxl, gmod2, megabyter/mb, twomegabyter/tmb, c64megacart/c64mc, magicdesk/md, md16, ocean, 8k, 16k, ultimax, crt/auto)."
+                     or a mnemonic (ar/action-replay, ef/easyflash, ef3/easyflash3, efxl, gmod2, gmod4, gmod4-rev1 (the 2026 hardware), megabyter/mb, twomegabyter/tmb, c64megacart/c64mc, magicdesk/md, md16, ocean, 8k, 16k, ultimax, crt/auto)."
                 )
             }
             CrtError::BankOutOfRange { bank, limit } => {
@@ -867,6 +894,8 @@ pub fn parse_crt(
     let hardware_type = read_u16_be(data, 0x16);
     let exrom = *data.get(0x18).unwrap_or(&0);
     let game = *data.get(0x19).unwrap_or(&0);
+    // The hardware revision exists since CRT 1.1; the byte is reserved in 1.0.
+    let revision = if read_u16_be(data, 0x14) >= 0x0101 { *data.get(0x1a).unwrap_or(&0) } else { 0 };
     let name = {
         let raw = data.get(0x20..0x40).unwrap_or(&[]);
         let zero = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -921,7 +950,7 @@ pub fn parse_crt(
     // ts:199-202
     let inferred = mapper_type
         .map(Some)
-        .unwrap_or_else(|| infer_mapper_type(hardware_type, exrom, game, &profiles))
+        .unwrap_or_else(|| infer_mapper_type(hardware_type, revision, exrom, game, &profiles))
         .ok_or(CrtError::UnknownHardware(hardware_type))?;
 
     Ok(ParsedCartridgeImage {
@@ -973,6 +1002,73 @@ fn build_linear_chip_data(
         }
     }
     result
+}
+
+/// The CHIP load address of the GMod2's EEPROM.
+const GMOD2_EEPROM_LOAD: u16 = 0xde00;
+
+/// A CHIP packet of a `.crt`; `data` is where its contents are in the file.
+struct CrtChip {
+    bank: usize,
+    load: u16,
+    data: std::ops::Range<usize>,
+}
+
+/// The CHIP packets of a `.crt`, in file order. A raw `.bin` has none.
+fn crt_chips(crt: &[u8]) -> impl Iterator<Item = CrtChip> + '_ {
+    let mut at = if is_crt(crt) { read_u32_be(crt, 0x10) as usize } else { crt.len() };
+    std::iter::from_fn(move || {
+        if at + 0x10 > crt.len() || &crt[at..at + 4] != b"CHIP" {
+            return None;
+        }
+        let size = read_u16_be(crt, at + 14) as usize;
+        let data = at + 0x10..(at + 0x10 + size).min(crt.len());
+        let chip = CrtChip { bank: read_u16_be(crt, at + 10) as usize, load: read_u16_be(crt, at + 12), data };
+        at += (read_u32_be(crt, at + 4) as usize).max(0x10 + size);
+        Some(chip)
+    })
+}
+
+fn push_chip(crt: &mut Vec<u8>, chip_type: u16, bank: u16, load: u16, data: &[u8]) {
+    crt.extend_from_slice(b"CHIP");
+    crt.extend_from_slice(&(0x10 + data.len() as u32).to_be_bytes());
+    crt.extend_from_slice(&chip_type.to_be_bytes());
+    crt.extend_from_slice(&bank.to_be_bytes());
+    crt.extend_from_slice(&load.to_be_bytes());
+    crt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    crt.extend_from_slice(data);
+}
+
+/// The live flash as the raw `.bin` it was attached from. The file keeps its length unless
+/// something was programmed behind its end; then it grows by whole banks.
+fn save_bin(raw: &[u8], flash: &[u8], bank_size: usize) -> Vec<u8> {
+    let used = flash.iter().rposition(|&b| b != 0xff).map_or(0, |i| i + 1);
+    let len = used.next_multiple_of(bank_size).max(raw.len()).min(flash.len());
+    flash[..len].to_vec()
+}
+
+/// The live flash of a cartridge with 8K banks at `$8000`, in the file it was attached from.
+/// In a `.crt` the header and the CHIP packets stay and get the live data; a bank that no
+/// packet covers and that is not blank gets a flash packet at the end, so nothing is lost.
+fn save_roml_banks(raw: &[u8], flash: &[u8]) -> Vec<u8> {
+    if !is_crt(raw) {
+        return save_bin(raw, flash, 0x2000);
+    }
+    let mut out = raw.to_vec();
+    let banks = flash.len() / 0x2000;
+    let mut covered = vec![false; banks];
+    for chip in crt_chips(raw).filter(|c| c.load == 0x8000 && c.bank < banks) {
+        let n = chip.data.len().min(0x2000);
+        let bank = chip.bank * 0x2000;
+        out[chip.data][..n].copy_from_slice(&flash[bank..bank + n]);
+        covered[chip.bank] = true;
+    }
+    for (bank, data) in flash.chunks_exact(0x2000).enumerate() {
+        if !covered[bank] && data.iter().any(|&b| b != 0xff) {
+            push_chip(&mut out, 2, bank as u16, 0x8000, data);
+        }
+    }
+    out
 }
 
 // ── BaseMapper + the read-only mapper families ──────────────────────────────
@@ -1642,6 +1738,7 @@ impl CartMapper for EasyFlashMapper {
                 flash_hi: Some(hi.snapshot_state(0)),
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: self.jumper,
                 easyflash_ram: self.io_ram.to_vec(),
@@ -1701,6 +1798,13 @@ impl CartMapper for EasyFlashMapper {
     /// CHIP packet, ordered by bank, ROML before ROMH, so no programmed half is
     /// lost.
     fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        if !is_crt(&self.image.raw_bytes) {
+            // A raw `.bin` has ROML and ROMH of a bank one after the other.
+            let lo = self.lo_flash.get_data(clk).to_vec();
+            let hi = self.hi_flash.get_data(clk);
+            let flat: Vec<u8> = lo.chunks(0x2000).zip(hi.chunks(0x2000)).flat_map(|(l, h)| [l, h].concat()).collect();
+            return Some(save_bin(&self.image.raw_bytes, &flat, 0x4000));
+        }
         let orig = &self.image.raw_bytes;
         if orig.len() < 0x40 {
             return None;
@@ -1821,10 +1925,16 @@ pub struct Gmod2Mapper {
     eeprom_clock: u8,
     flash: Flash040,
     eeprom: M93c86,
+    /// The file it was attached from, for the save-back.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl Gmod2Mapper {
     pub fn new(image: &ParsedCartridgeImage) -> Self {
+        let mut eeprom = M93c86::new();
+        if let Some(data) = crt_chips(&image.raw_bytes).find(|c| c.load == GMOD2_EEPROM_LOAD).map(|c| c.data) {
+            eeprom.load_data(&image.raw_bytes[data]);
+        }
         Gmod2Mapper {
             current_bank: 0,
             register: 0,
@@ -1837,7 +1947,8 @@ impl Gmod2Mapper {
                 "gmod2",
                 FLASH040_NORMAL,
             ),
-            eeprom: M93c86::new(),
+            eeprom,
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
         }
     }
 
@@ -1946,6 +2057,7 @@ impl CartMapper for Gmod2Mapper {
                 flash_hi: None,
                 eeprom: Some(self.eeprom.snapshot_state()),
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2001,6 +2113,38 @@ impl CartMapper for Gmod2Mapper {
             self.eeprom.load_data(&bytes[flash_len..]);
         }
     }
+    /// The flash like every 8K-bank cartridge, and the EEPROM in a CHIP packet of its own at
+    /// `$DE00`. A raw `.bin` has no place for the EEPROM: only the flash is saved there.
+    ///
+    /// A `.crt` that gets a new packet gets all 64 banks, in order, and the EEPROM last: VICE
+    /// refuses a packet that is not an 8K flash bank but stops reading after 64, and its
+    /// cartconv goes by the order of the packets, not by their bank numbers.
+    fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        let flash = self.flash.get_data(clk);
+        let mut out = save_roml_banks(&self.raw_bytes, flash);
+        if !is_crt(&out) {
+            return Some(out);
+        }
+        let eeprom = self.eeprom.get_data();
+        let packet = crt_chips(&out).find(|c| c.load == GMOD2_EEPROM_LOAD).map(|c| c.data);
+        let new_eeprom = packet.is_none() && eeprom.iter().any(|&b| b != 0xff);
+        if new_eeprom || out.len() > self.raw_bytes.len() {
+            let mut all = self.raw_bytes.to_vec();
+            for bank in 0..64 {
+                if !crt_chips(&self.raw_bytes).any(|c| c.load == 0x8000 && c.bank == bank) {
+                    push_chip(&mut all, 2, bank as u16, 0x8000, &[0xff; 0x2000]);
+                }
+            }
+            out = save_roml_banks(&all, flash);
+        }
+        if let Some(data) = packet {
+            let n = data.len().min(eeprom.len());
+            out[data][..n].copy_from_slice(&eeprom[..n]);
+        } else if new_eeprom {
+            push_chip(&mut out, 3, 0, GMOD2_EEPROM_LOAD, eeprom);
+        }
+        Some(out)
+    }
 }
 
 /// ts:1060-1137 — MegabyterMapper. Protovision MegaByter: 1MB MX29F800CB flash
@@ -2012,6 +2156,8 @@ pub struct MegabyterMapper {
     register00: u8, // bank
     register02: u8, // mode (bits 0-1) + LED (bit 7)
     flash: Flash040,
+    /// The file it was attached from, for the save-back.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl MegabyterMapper {
@@ -2024,6 +2170,7 @@ impl MegabyterMapper {
                 "megabyter",
                 FLASH800_CB,
             ),
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
         }
     }
     fn flash_offset(&self, address: u16) -> u32 {
@@ -2108,6 +2255,7 @@ impl CartMapper for MegabyterMapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2141,6 +2289,9 @@ impl CartMapper for MegabyterMapper {
     }
     fn set_writable_image(&mut self, bytes: &[u8]) {
         self.flash.load_data(bytes);
+    }
+    fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        Some(save_roml_banks(&self.raw_bytes, self.flash.get_data(clk)))
     }
 }
 
@@ -2249,6 +2400,7 @@ impl CartMapper for TwoMegabyterMapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2287,6 +2439,9 @@ impl CartMapper for TwoMegabyterMapper {
     /// (ROML or ROMH of a bank) that no packet covers and is not all $FF (programmed at
     /// runtime) is appended as a new flash CHIP packet, so no programmed half is lost.
     fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        if !is_crt(&self.image.raw_bytes) {
+            return Some(save_bin(&self.image.raw_bytes, self.flash.get_data(clk), 0x4000));
+        }
         let orig = &self.image.raw_bytes;
         if orig.len() < 0x40 {
             return None;
@@ -2388,6 +2543,8 @@ pub struct C64MegaCartMapper {
     bank: u16, // 14-bit ROML bank: bits 0-7 via $DE00, bits 8-13 via $DF00
     mode: C64MegaCartMode,
     flash: Flash040,
+    /// The file it was attached from, for the save-back.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl C64MegaCartMapper {
@@ -2400,6 +2557,7 @@ impl C64MegaCartMapper {
                 "c64megacart",
                 FLASH040_160,
             ),
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
         }
     }
     /// c64megacart.c — (addr & $1FFF) + (roml_bank << 13). Same for ROML ($8000)
@@ -2499,6 +2657,7 @@ impl CartMapper for C64MegaCartMapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2537,6 +2696,9 @@ impl CartMapper for C64MegaCartMapper {
     fn set_writable_image(&mut self, bytes: &[u8]) {
         self.flash.load_data(bytes);
     }
+    fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        Some(save_roml_banks(&self.raw_bytes, self.flash.get_data(clk)))
+    }
 }
 
 /// ts:120-154 — mapperFromImage: build the concrete mapper for a parsed image.
@@ -2558,7 +2720,7 @@ pub fn mapper_from_image(
         MapperType::MegaByter => Ok(Box::new(MegabyterMapper::new(image))),
         MapperType::C64MegaCart => Ok(Box::new(C64MegaCartMapper::new(image))),
         MapperType::TwoMegabyter => Ok(Box::new(TwoMegabyterMapper::new(image)?)),
-        MapperType::Gmod4 => Ok(Box::new(Gmod4Mapper::new(image))),
+        MapperType::Gmod4 | MapperType::Gmod4Rev1 => Ok(Box::new(Gmod4Mapper::new(image))),
         MapperType::EasyFlash3 => Ok(Box::new(crate::ef3::Ef3Mapper::new(image)?)),
         MapperType::ActionReplay => Ok(Box::new(crate::action_replay::ActionReplayMapper::new(image)?)),
         // The self-config harness is constructed directly (SelfConfigCartMapper::new
@@ -2569,8 +2731,24 @@ pub fn mapper_from_image(
 }
 
 /// GMod4 (iComp / individual Computers; VICE patch #368 `c64/cart/gmod4.c`, CRT hw 91).
-/// 8 MiB **SPI** flash — the first serial-flash family here, so it uses `spi_flash`
-/// rather than `flash040`. Register map (`$DE00-$DE0F`, mirrored 16× across `$DExx`):
+/// **SPI** flash — the first serial-flash family here, so it uses `spi_flash` rather than
+/// `flash040`. There are two hardware generations with different registers.
+///
+/// ## First generation (CRT revision 0)
+///
+/// VICE patch #368 up to r45451. 4, 8 or 16 MiB. `$DE00-$DE07`, mirrored across `$DExx`:
+///
+/// ```text
+///   $DE00 both banks    $DE01 $A000 bank    $DE02 $8000 bank    $DE04-$07 CONTROL
+/// ```
+///
+/// CONTROL bits 0-4 are as below; bit 5 is flash address line A23 while bitbang is off. No
+/// contexts, no intrusive mode, and the bank registers always work. An address line a
+/// smaller chip does not have is ignored. RESET clears the bank registers.
+///
+/// ## 2026 hardware (CRT revision 1)
+///
+/// 8 MiB. Register map (`$DE00-$DE0F`, mirrored 16× across `$DExx`):
 ///
 /// ```text
 ///   $DE00 select context A            $DE08 select context B
@@ -2610,7 +2788,12 @@ pub fn mapper_from_image(
 /// hardware as the only oracle. That is a deliberate decision, recorded in Spec 803 §6.
 #[derive(Clone)]
 pub struct Gmod4Mapper {
+    /// First hardware generation (CRT revision 0). It keeps its banks in the context A
+    /// registers.
+    first_gen: bool,
     flash: crate::spi_flash::SpiFlash,
+    /// The file it was attached from, for the write-back. Shared: a checkpoint clones the mapper.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 
     // ── CONTROL register ──────────────────────────────────────────────────────
     bitbang: bool,
@@ -2618,6 +2801,8 @@ pub struct Gmod4Mapper {
     roma000_enabled: bool,
     rome000_enabled: bool,
     a22: u32,
+    /// First generation only.
+    a23: u32,
     intrusive: bool,
     banking_enabled: bool,
     /// Stored, never acted on. See the AGR note above.
@@ -2638,10 +2823,21 @@ pub struct Gmod4Mapper {
 
 impl Gmod4Mapper {
     pub fn new(image: &ParsedCartridgeImage) -> Self {
-        // 8 MiB linear image; `spi_flash` pads to the device capacity.
-        let data = build_linear_chip_data(image, |b| b.roml.as_ref(), 1024);
+        use crate::spi_flash::{SpiFlash, SpiFlashType};
+        let first_gen = image.mapper_type == MapperType::Gmod4;
+        let data = Self::linear_image(image);
+        // The first generation came with three chip sizes; the image says which one (the
+        // chips are VICE's `gmod4_set_flash_image`).
+        let chip = match data.len() {
+            _ if !first_gen => SpiFlashType::W25q64cv,
+            0..=0x40_0000 => SpiFlashType::Zd25q32c,
+            0x40_0001..=0x80_0000 => SpiFlashType::En25qh64a,
+            _ => SpiFlashType::En25qh128a,
+        };
         Gmod4Mapper {
-            flash: crate::spi_flash::SpiFlash::new(data, crate::spi_flash::SpiFlashType::W25q64cv),
+            first_gen,
+            flash: SpiFlash::new(data, chip), // pads to the device capacity
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
             bitbang: false,
             // The ROM-enable bits are INVERTED in the register: 0 = enabled. After a
             // power-up the register reads as 0, so all three windows are live.
@@ -2649,6 +2845,7 @@ impl Gmod4Mapper {
             roma000_enabled: true,
             rome000_enabled: true,
             a22: 0,
+            a23: 0,
             intrusive: false,
             banking_enabled: false,
             agr: false,
@@ -2661,6 +2858,32 @@ impl Gmod4Mapper {
             rom8000_bank_b: 0,
             roma000_bank_b: 0,
         }
+    }
+
+    /// The flash contents in address order. Two CHIP layouts exist:
+    ///
+    /// - 16K CHIPs at `$8000`, numbered by 16K bank: what VICE and its cartconv write
+    ///   (`crt_read_chip(rawcart, chip.bank << 14, …)`). The parser splits one into
+    ///   `roml` + `romh_a000`.
+    /// - 8K CHIPs at `$8000`, numbered by 8K half-bank: what a raw `.bin` becomes here.
+    ///
+    /// A bank with an upper half can only come from the first one.
+    fn linear_image(image: &ParsedCartridgeImage) -> Vec<u8> {
+        if !image.banks.values().any(|b| b.romh_a000.is_some()) {
+            return build_linear_chip_data(image, |b| b.roml.as_ref(), 1);
+        }
+        let highest = image.banks.keys().copied().max().unwrap_or(0) as usize;
+        let mut data = vec![0xffu8; (highest + 1) * 0x4000];
+        for (&bank, b) in &image.banks {
+            let base = bank as usize * 0x4000;
+            if let Some(roml) = b.roml.as_ref() {
+                data[base..base + 0x2000].copy_from_slice(roml);
+            }
+            if let Some(romh) = b.romh_a000.as_ref() {
+                data[base + 0x2000..base + 0x4000].copy_from_slice(romh);
+            }
+        }
+        data
     }
 
     /// `mem_config = ((~pport.dir | pport.data) & 7)` — the EFFECTIVE LORAM/HIRAM/CHAREN,
@@ -2692,21 +2915,32 @@ impl Gmod4Mapper {
         if self.context == 0 { self.roma000_bank_a as u32 } else { self.roma000_bank_b as u32 }
     }
 
+    /// The flash address lines above the bank registers.
+    fn high_lines(&self) -> u32 {
+        (self.a22 << 22) | (self.a23 << 23)
+    }
+
+    /// The bank registers take effect: always in the first generation, with CONTROL bit 6
+    /// in the 2026 hardware.
+    fn banks_live(&self) -> bool {
+        self.first_gen || self.banking_enabled
+    }
+
     /// `$8000` window offset. With banking off the bank bits drop out entirely — the
     /// window then shows the low half of bank 0.
     fn offset_8000(&self, address: u16) -> u32 {
-        let base = (address & 0x1fff) as u32 + (self.a22 << 22);
-        if self.banking_enabled { base + (self.bank_8000() << 14) } else { base }
+        let base = (address & 0x1fff) as u32 + self.high_lines();
+        if self.banks_live() { base + (self.bank_8000() << 14) } else { base }
     }
     /// `$A000` window — the ODD 8K half of the same 16K bank, hence `+ 0x2000`.
     fn offset_a000(&self, address: u16) -> u32 {
-        let base = (address & 0x1fff) as u32 + 0x2000 + (self.a22 << 22);
-        if self.banking_enabled { base + (self.bank_a000() << 14) } else { base }
+        let base = (address & 0x1fff) as u32 + 0x2000 + self.high_lines();
+        if self.banks_live() { base + (self.bank_a000() << 14) } else { base }
     }
     /// `$E000` — never banked. Always the odd half of bank 0 ("bank #1" in the wiki's
     /// numbering), so the cart's vectors survive any banking the running code does.
     fn offset_e000(&self, address: u16) -> u32 {
-        (address & 0x1fff) as u32 + 0x2000 + (self.a22 << 22)
+        (address & 0x1fff) as u32 + 0x2000 + self.high_lines()
     }
 
     /// The `$DE00` trampoline: 256 bytes from bank 0, at `$1E00` (context A) or `$1F00`
@@ -2714,7 +2948,7 @@ impl Gmod4Mapper {
     /// and stay reachable no matter what the banking registers currently point at.
     fn offset_io1(&self, address: u16) -> u32 {
         let page = if self.context == 0 { 0x1e00 } else { 0x1f00 };
-        (address & 0x00ff) as u32 + page + (self.a22 << 22)
+        (address & 0x00ff) as u32 + page + self.high_lines()
     }
 
     /// While bitbanging, a ROM window reads the SPI data line in bit 7 instead of flash
@@ -2728,8 +2962,9 @@ impl Gmod4Mapper {
     }
 
     fn flash_byte(&self, offset: u32) -> u8 {
+        // A chip ignores the address lines it does not have.
         let img = self.flash.image();
-        img.get(offset as usize).copied().unwrap_or(0xff)
+        img[offset as usize & (img.len() - 1)]
     }
 
     /// Shared by `read` and `peek`: which byte (if any) this window yields. `peek` must
@@ -2810,7 +3045,7 @@ impl CartMapper for Gmod4Mapper {
         Ok(self.flash.image()[off])
     }
     fn mapper_type(&self) -> MapperType {
-        MapperType::Gmod4
+        if self.first_gen { MapperType::Gmod4 } else { MapperType::Gmod4Rev1 }
     }
 
     /// `cart_config_changed_slotmain(CMODE_RAM, CMODE_ULTIMAX, CMODE_READ)` — GMod4 holds
@@ -2845,7 +3080,16 @@ impl CartMapper for Gmod4Mapper {
             return false;
         }
 
-        match address & 0x0f {
+        // The first generation decodes three address lines and has one set of registers.
+        let register = match (self.first_gen, address & 0x07) {
+            (false, _) => address & 0x0f,
+            (true, 0x00) => 0x03, // both banks
+            (true, 0x01) => 0x02, // $A000 bank
+            (true, 0x02) => 0x01, // $8000 bank
+            (true, 0x03) => return true, // read side only
+            (true, _) => 0x04,
+        };
+        match register {
             // Any banking write also selects its context.
             0x00 => self.context = 0,
             0x01 => {
@@ -2887,6 +3131,10 @@ impl CartMapper for Gmod4Mapper {
                     self.spi_cs = (value >> 5) & 1;
                     self.spi_data_in = (value >> 6) & 1;
                     self.spi_clock = (value >> 7) & 1;
+                    // Shares its bit with /CS; ROM is not visible in this mode.
+                    self.a23 = 0;
+                } else if self.first_gen {
+                    self.a23 = ((value >> 5) & 1) as u32;
                 } else {
                     self.intrusive = (value & 0x20) != 0;
                     self.banking_enabled = (value & 0x40) != 0;
@@ -2915,6 +3163,12 @@ impl CartMapper for Gmod4Mapper {
         self.roma000_enabled = true;
         self.rome000_enabled = true;
         self.a22 = 0;
+        self.a23 = 0;
+        if self.first_gen {
+            // VICE `gmod4_reset` (r45451) clears the banks of this generation.
+            self.rom8000_bank_a = 0;
+            self.roma000_bank_a = 0;
+        }
         self.intrusive = false;
         self.banking_enabled = false;
         self.agr = false;
@@ -2928,7 +3182,7 @@ impl CartMapper for Gmod4Mapper {
     /// bank 0's odd half so the cart's vectors survive whatever the running code
     /// banks in). With banking disabled every window shows bank 0.
     fn active_bank(&self, addr: u16) -> u16 {
-        if !self.banking_enabled {
+        if !self.banks_live() {
             return 0;
         }
         match addr {
@@ -2949,12 +3203,22 @@ impl CartMapper for Gmod4Mapper {
                     | ((!self.roma000_enabled as u8) << 2)
                     | ((!self.rome000_enabled as u8) << 3)
                     | ((self.a22 as u8) << 4)
-                    | ((self.intrusive as u8) << 5)
+                    | ((self.intrusive as u8 | self.a23 as u8) << 5)
                     | ((self.banking_enabled as u8) << 6)
                     | ((self.agr as u8) << 7),
             ),
             flash: Some(FlashCartState {
                 spi: Some(self.flash.snap_state()),
+                gmod4: Some(Gmod4CartState {
+                    context: self.context,
+                    rom8000_bank_a: self.rom8000_bank_a,
+                    roma000_bank_a: self.roma000_bank_a,
+                    rom8000_bank_b: self.rom8000_bank_b,
+                    roma000_bank_b: self.roma000_bank_b,
+                    spi_cs: self.spi_cs,
+                    spi_data_in: self.spi_data_in,
+                    spi_clock: self.spi_clock,
+                }),
                 ..Default::default()
             }),
         }
@@ -2967,14 +3231,35 @@ impl CartMapper for Gmod4Mapper {
             self.roma000_enabled = (cr & 0x04) == 0;
             self.rome000_enabled = (cr & 0x08) == 0;
             self.a22 = ((cr >> 4) & 1) as u32;
-            self.intrusive = (cr & 0x20) != 0;
-            self.banking_enabled = (cr & 0x40) != 0;
-            self.agr = (cr & 0x80) != 0;
-        }
-        if let Some(f) = state.flash.as_ref() {
-            if let Some(spi) = f.spi.as_ref() {
-                self.flash.restore_snap_state(spi);
+            if self.first_gen {
+                self.a23 = ((cr >> 5) & 1) as u32;
+            } else {
+                self.intrusive = (cr & 0x20) != 0;
+                self.banking_enabled = (cr & 0x40) != 0;
+                self.agr = (cr & 0x80) != 0;
             }
+        }
+        match state.flash.as_ref().and_then(|f| f.gmod4) {
+            Some(g) => {
+                self.context = g.context;
+                self.rom8000_bank_a = g.rom8000_bank_a;
+                self.roma000_bank_a = g.roma000_bank_a;
+                self.rom8000_bank_b = g.rom8000_bank_b;
+                self.roma000_bank_b = g.roma000_bank_b;
+                self.spi_cs = g.spi_cs;
+                self.spi_data_in = g.spi_data_in;
+                self.spi_clock = g.spi_clock;
+            }
+            // An older checkpoint, or a swap to a new build of the cartridge, names the $8000
+            // bank only. Both windows get it, as with a write to the register for both.
+            None => {
+                self.context = 0;
+                self.rom8000_bank_a = state.current_bank as u8;
+                self.roma000_bank_a = state.current_bank as u8;
+            }
+        }
+        if let Some(spi) = state.flash.as_ref().and_then(|f| f.spi.as_ref()) {
+            self.flash.restore_snap_state(spi);
         }
     }
 
@@ -2984,6 +3269,72 @@ impl CartMapper for Gmod4Mapper {
 
     fn is_writable_dirty(&self) -> bool {
         self.flash.is_dirty()
+    }
+    fn persists_writable_state(&self) -> bool {
+        true
+    }
+    fn writable_generation(&self) -> u64 {
+        self.flash.writable_generation()
+    }
+    fn writable_image(&mut self, _clk: u64) -> Option<Vec<u8>> {
+        Some(self.flash.image().to_vec())
+    }
+    fn set_writable_image(&mut self, bytes: &[u8]) {
+        self.flash.load_data(bytes);
+    }
+    /// The live flash in the file it was attached from: header and CHIP packets stay, their
+    /// data is replaced. Programmed flash that no packet covers gets packets of its own, in
+    /// the layout of the file (see `linear_image`). A raw `.bin` stays one and grows if needed.
+    fn crt_image(&mut self, _clk: u64) -> Option<Vec<u8>> {
+        const HALF: usize = 0x2000;
+        let flash = self.flash.image();
+        if !is_crt(&self.raw_bytes) {
+            let used = flash.iter().rposition(|&b| b != 0xff).map_or(0, |i| i + 1);
+            let len = used.next_multiple_of(2 * HALF).max(self.raw_bytes.len()).min(flash.len());
+            return Some(flash[..len].to_vec());
+        }
+        let mut out = self.raw_bytes.to_vec();
+        let mut chips = Vec::new(); // (bank, load address, data offset, size)
+        let mut offset = read_u32_be(&out, 0x10) as usize;
+        while out.get(offset..offset + 4) == Some(b"CHIP") && offset + 0x10 <= out.len() {
+            let size = read_u16_be(&out, offset + 14) as usize;
+            chips.push((
+                read_u16_be(&out, offset + 10) as usize,
+                read_u16_be(&out, offset + 12),
+                offset + 0x10,
+                size,
+            ));
+            offset += (read_u32_be(&out, offset + 4) as usize).max(0x10 + size);
+        }
+        let banks_16k = chips.iter().any(|&(_, load, _, size)| load == 0xa000 || size > HALF);
+        let bank_size = if banks_16k { 2 * HALF } else { HALF };
+        let mut covered = vec![false; flash.len() / HALF];
+        for (bank, load, data, size) in chips {
+            let at = bank * bank_size + if load == 0xa000 { HALF } else { 0 };
+            if at + size > flash.len() || data + size > out.len() {
+                continue;
+            }
+            out[data..data + size].copy_from_slice(&flash[at..at + size]);
+            covered[at / HALF..(at + size).div_ceil(HALF)].fill(true);
+        }
+        for (bank, bytes) in flash.chunks_exact(bank_size).enumerate() {
+            let halves = &covered[bank * bank_size / HALF..(bank + 1) * bank_size / HALF];
+            // A bank without any packet gets one of the full size, else each half its own.
+            let chunk = if halves.contains(&true) { HALF } else { bank_size };
+            for (i, part) in bytes.chunks_exact(chunk).enumerate() {
+                if halves[i] || part.iter().all(|&b| b == 0xff) {
+                    continue;
+                }
+                out.extend_from_slice(b"CHIP");
+                out.extend_from_slice(&(0x10 + chunk as u32).to_be_bytes());
+                out.extend_from_slice(&2u16.to_be_bytes()); // chip type: flash
+                out.extend_from_slice(&(bank as u16).to_be_bytes());
+                out.extend_from_slice(&(0x8000 + (i * HALF) as u16).to_be_bytes());
+                out.extend_from_slice(&(chunk as u16).to_be_bytes());
+                out.extend_from_slice(part);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -3076,10 +3427,11 @@ fn bin_geometry(mapper_type: MapperType) -> Result<BinGeometry, CrtError> {
         MapperType::C64MegaCart => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 0, game: 1, max_banks: 256 },
         // TwoMegabyter: 128 banks of 16 KiB, ROML then ROMH per bank; boots in 16K.
         MapperType::TwoMegabyter => BinGeometry { bank_unit: 0x4000, layout: Roml16kRomhA000, exrom: 0, game: 0, max_banks: 128 },
-        // GMod4 holds 8 MiB. Banking is in 16K units (bank << 14) with the low 8K at
+        // The 2026 GMod4 holds 8 MiB, the first generation up to 16. Banking is in 16K units (bank << 14) with the low 8K at
         // $8000 and the high 8K at $A000, so a linear image is 1024 x 8K halves. The
         // cart asserts ULTIMAX permanently (see Gmod4Mapper::get_lines).
-        MapperType::Gmod4 => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 1, game: 0, max_banks: 1024 },
+        MapperType::Gmod4 => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 1, game: 0, max_banks: 2048 },
+        MapperType::Gmod4Rev1 => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 1, game: 0, max_banks: 1024 },
         // EasyFlash 3: 8 MB = 512 banks of 16 KB, slot-major (`slot*64 + bank`), ROML half
         // then ROMH half per bank, as a CRT's packets number them.
         MapperType::EasyFlash3 => BinGeometry { bank_unit: 0x4000, layout: Roml16kRomhA000, exrom: 1, game: 0, max_banks: 512 },
@@ -3265,6 +3617,8 @@ pub fn resolve_cart_type(s: &str) -> Result<CartType, CrtError> {
         "efxl" | "easyflashxl" => MapperType::EasyFlashXl,
         "ef3" | "easyflash3" => MapperType::EasyFlash3,
         "gmod2" => MapperType::Gmod2,
+        "gmod4" => MapperType::Gmod4,
+        "gmod4-rev1" => MapperType::Gmod4Rev1,
         "megabyter" | "mb" => MapperType::MegaByter,
         "twomegabyter" | "tmb" => MapperType::TwoMegabyter,
         "c64megacart" | "c64mc" => MapperType::C64MegaCart,
@@ -3278,6 +3632,30 @@ pub fn resolve_cart_type(s: &str) -> Result<CartType, CrtError> {
         _ => return Err(CrtError::UnknownCartType(s.to_string())),
     };
     Ok(CartType::Forced(mt))
+}
+
+/// The name of a cartridge type that [`resolve_cart_type`] reads back. `None` for what has no
+/// name to attach by: a self-configuring cartridge that has not found its type yet.
+pub fn cart_type_name(ty: MapperType) -> Option<&'static str> {
+    Some(match ty {
+        MapperType::EasyFlash => "easyflash",
+        MapperType::EasyFlashXl => "easyflashxl",
+        MapperType::EasyFlash3 => "easyflash3",
+        MapperType::Gmod2 => "gmod2",
+        MapperType::Gmod4 => "gmod4",
+        MapperType::Gmod4Rev1 => "gmod4-rev1",
+        MapperType::MegaByter => "megabyter",
+        MapperType::TwoMegabyter => "twomegabyter",
+        MapperType::C64MegaCart => "c64megacart",
+        MapperType::MagicDesk => "magicdesk",
+        MapperType::MagicDesk16 => "magicdesk16",
+        MapperType::Ocean => "ocean",
+        MapperType::ActionReplay => "action-replay",
+        MapperType::Normal8k => "8k",
+        MapperType::Normal16k => "16k",
+        MapperType::Ultimax => "ultimax",
+        _ => return None,
+    })
 }
 
 /// §790.3 (S1) — STRUCTURAL-ONLY first-cut type detect for a raw `.bin` attached
